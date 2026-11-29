@@ -24,13 +24,13 @@ class RiskScoringConfig:
     """Configurable weights and thresholds for risk scoring."""
     # Base sensitivity score by credential category (0-60)
     category_base_scores: Dict[str, float] = field(default_factory=lambda: {
-        "cloud_iam": 55.0,
-        "cryptographic_key": 55.0,
-        "payment_key": 55.0,
-        "database_credential": 50.0,
-        "vcs_token": 50.0,
-        "ai_api_key": 45.0,
-        "auth_token": 40.0,
+        "cloud_iam": 65.0,
+        "cryptographic_key": 65.0,
+        "payment_key": 65.0,
+        "database_credential": 60.0,
+        "vcs_token": 60.0,
+        "ai_api_key": 50.0,
+        "auth_token": 45.0,
         "generic_high_entropy": 35.0,
         "generic_secret": 35.0,
     })
