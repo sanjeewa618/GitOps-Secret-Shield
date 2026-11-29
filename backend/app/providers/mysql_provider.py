@@ -105,14 +105,9 @@ class MySQLRotationProvider(BaseRotationProvider):
                 connect_timeout=10, autocommit=True,
             )
             with conn.cursor() as cur:
-                # ALTER USER uses a parameterised format via Python string
-                # formatting only for the identifier; value is escaped.
-                safe_pass = conn.escape_string(new_password)
-                safe_user = conn.escape_string(target_user)
-                safe_host_val = conn.escape_string(target_host)
                 cur.execute(
-                    f"ALTER USER '{safe_user}'@'{safe_host_val}' "
-                    f"IDENTIFIED BY '{safe_pass}';"
+                    "ALTER USER %s@%s IDENTIFIED BY %s;",
+                    (target_user, target_host, new_password),
                 )
                 cur.execute("FLUSH PRIVILEGES;")
             conn.close()
