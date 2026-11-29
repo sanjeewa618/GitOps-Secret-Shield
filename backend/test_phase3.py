@@ -37,11 +37,10 @@ def ensure_db_schema():
     _apply_phase3_migrations()
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="function")
 def db():
-    session = SessionLocal()
-    yield session
-    session.close()
+    with SessionLocal() as session:
+        yield session
 
 
 @pytest.fixture

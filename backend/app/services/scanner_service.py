@@ -48,6 +48,8 @@ class DetectionRulesConfig:
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{32,64}$")
+_CAMEL_CASE_IDENT_RE = re.compile(r"^[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+){2,}$")
+_SNAKE_CASE_IDENT_RE = re.compile(r"^[a-zA-Z]+(?:_[a-zA-Z]+){2,}$")
 _CONTEXT_ASSIGN_RE = re.compile(
     r"(?i)\b([a-z0-9_]*(?:secret|token|key|password|passwd|auth|credential|dsn)[a-z0-9_]*)\s*[:=]\s*['\"]([A-Za-z0-9+/=_\-!@#$%^&*]{12,})['\"]"
 )
@@ -102,11 +104,15 @@ class ScannerService:
         if "/" in candidate and "://" not in candidate:
             if candidate.count("/") >= 2 or re.match(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$", candidate):
                 return True
+        # Ignore ordinary CamelCase / snake_case code identifiers (e.g. TestUnsupportedProviderFallback)
+        if _CAMEL_CASE_IDENT_RE.match(candidate) or _SNAKE_CASE_IDENT_RE.match(candidate):
+            return True
         # Require at least 2 character classes for generic entropy tokens
         classes = sum([
             any(c.islower() for c in candidate),
             any(c.isupper() for c in candidate),
             any(c.isdigit() for c in candidate),
+            any(c in "+/=_-!@#$%^&*" for c in candidate),
         ])
         if classes < 2:
             return True
@@ -231,6 +237,14 @@ class ScannerService:
                     ):
                         continue
                     entropy = cls.calculate_shannon_entropy(token)
+                    # Standalone high-entropy tokens (without key=val context) must have >=3 char classes or >=4.5 bits/char
+                    token_classes = sum([
+                        any(c.islower() for c in token),
+                        any(c.isupper() for c in token),
+                        any(c.isdigit() for c in token),
+                    ])
+                    if token_classes < 3 and entropy < 4.5:
+                        continue
                     if entropy >= cfg.entropy_threshold:
                         seen_on_line.add((line_idx, fp))
                         risk = risk_scoring_service.evaluate_finding(

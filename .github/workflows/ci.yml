@@ -70,6 +70,7 @@ jobs:
   backend-tests:
     name: 🧪 Backend Tests (pytest)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [ secret-scan, frontend-build ]
 
     services:
@@ -121,7 +122,7 @@ jobs:
           cache-dependency-path: backend/requirements.txt
 
       - name: Install backend dependencies
-        run: pip install -r backend/requirements.txt pytest pytest-asyncio
+        run: pip install -r backend/requirements.txt pytest pytest-asyncio pytest-timeout
 
       - name: Download built frontend for dashboard endpoint test
         uses: actions/download-artifact@v4
@@ -129,16 +130,23 @@ jobs:
           name: frontend-dist
           path: frontend/dist
 
-      - name: Initialize test database schema
+      - name: Wait for Vault & initialize test database schema
         working-directory: backend
         run: |
+          for i in $(seq 1 15); do
+            if curl -sf http://localhost:8200/v1/sys/health >/dev/null 2>&1; then
+              echo "Vault is ready"
+              break
+            fi
+            sleep 1
+          done
           python -c "from app.database.base import Base; from app.database.session import engine; from app.main import _apply_phase3_migrations; Base.metadata.create_all(bind=engine); _apply_phase3_migrations(); print('DB schema ready')"
 
       - name: Run full test suite
         working-directory: backend
         run: |
-          python -m pytest test_full_suite.py test_phase1.py test_phase2_3.py test_phase2.py test_phase3.py \
-            -v --tb=short --no-header \
+          python -m pytest test_full_suite.py test_phase1.py test_phase2_3.py test_phase2.py test_phase3.py test_phase3_e2e.py \
+            -v --tb=short --no-header --timeout=60 \
             --junit-xml=../test-results.xml
 
       - name: Upload test results

@@ -38,11 +38,10 @@ WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "your_local_test_secret_chan
 # Fixtures
 # ═══════════════════════════════════════════════════════════
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="function")
 def db():
-    session = SessionLocal()
-    yield session
-    session.close()
+    with SessionLocal() as session:
+        yield session
 
 
 @pytest.fixture(autouse=True)

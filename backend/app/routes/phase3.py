@@ -13,6 +13,7 @@ Endpoints:
 """
 
 import os
+import tempfile
 from datetime import datetime
 from typing import Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -67,8 +68,28 @@ def scan_git_history(
     current_user: UserInDB = Depends(require_admin),
 ):
     """Scan historical Git commits for leaked credentials (Admin only)."""
-    default_repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-    target_path = payload.repo_path or default_repo
+    default_repo = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    temp_root = os.path.realpath(tempfile.gettempdir())
+    if payload.repo_path:
+        if ".." in payload.repo_path.replace("\\", "/").split("/"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid repository path: path traversal is not permitted.",
+            )
+        resolved = os.path.realpath(payload.repo_path)
+        if not (
+            resolved == default_repo
+            or resolved.startswith(default_repo + os.sep)
+            or resolved.startswith(temp_root + os.sep)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Repository path is outside allowed workspace directories.",
+            )
+        target_path = resolved
+    else:
+        target_path = default_repo
+
     result = GitHistoryService.scan_repository_history(
         db=db,
         repo_path=target_path,

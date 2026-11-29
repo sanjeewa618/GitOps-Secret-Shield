@@ -26,14 +26,14 @@ class PostgreSQLRotationProvider(BaseRotationProvider):
     @staticmethod
     def generate_secure_password(length: int = 32) -> str:
         """Generates a cryptographically strong random password."""
-        # Mix uppercase, lowercase, numbers, and special characters
-        chars = string.ascii_letters + string.digits + "!#%*+,-./:=?@^_~"
+        # Mix uppercase, lowercase, numbers, and special characters (exclude ':' and '%' to avoid SQL bind/pyformat parsing)
+        chars = string.ascii_letters + string.digits + "!#*+,-./=?@^_~"
         # Ensure at least one from each category
         password = [
             secrets.choice(string.ascii_uppercase),
             secrets.choice(string.ascii_lowercase),
             secrets.choice(string.digits),
-            secrets.choice("!#%*+,-./:=?@^_~"),
+            secrets.choice("!#*+,-./=?@^_~"),
         ]
         password += [secrets.choice(chars) for _ in range(length - 4)]
         secrets.SystemRandom().shuffle(password)
