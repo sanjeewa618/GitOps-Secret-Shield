@@ -13,6 +13,9 @@ passlib[bcrypt]>=1.7.4
 bcrypt==4.0.1
 python-multipart>=0.0.9
 
+# Phase 4: Prometheus Observability
+prometheus-client>=0.21.0
+
 # Phase 2: Optional rotation providers (install when needed)
 # pymysql>=1.1.0
 # redis>=5.0.0

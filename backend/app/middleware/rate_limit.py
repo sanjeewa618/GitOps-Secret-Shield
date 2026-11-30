@@ -50,8 +50,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        # Exempt health checks and static assets
-        if request.url.path in ("/health", "/favicon.ico") or request.url.path.startswith("/dashboard"):
+        # Exempt health checks, metrics, and static assets
+        if request.url.path in ("/health", "/health/live", "/health/ready", "/metrics", "/favicon.ico") or request.url.path.startswith("/dashboard"):
             return await call_next(request)
 
         client_ip = _get_client_ip(request)

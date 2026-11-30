@@ -2,6 +2,7 @@ import logging
 from typing import Optional, Dict, Any
 import httpx
 from app.config.settings import settings
+from app.services.metrics_service import VAULT_OPERATIONS_TOTAL
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ class VaultService:
                         else 1
                     )
                     full_path = f"secret/data/{subpath}"
+                    VAULT_OPERATIONS_TOTAL.labels(operation="write", outcome="success").inc()
                     logger.info(f"Successfully stored credential in Vault: {full_path}")
                     return {
                         "success": True,
@@ -90,13 +92,15 @@ class VaultService:
                         "version": version,
                     }
                 else:
-                    logger.error(f"Failed to store secret in Vault: HTTP {res.status_code} - {res.text}")
+                    VAULT_OPERATIONS_TOTAL.labels(operation="write", outcome="failed").inc()
+                    logger.error(f"Failed to store secret in Vault: HTTP {res.status_code}")
                     return {
                         "success": False,
-                        "error": f"Vault returned HTTP {res.status_code}: {res.text}",
+                        "error": f"Vault returned HTTP {res.status_code}",
                         "vault_path": f"secret/data/{subpath}",
                     }
         except Exception as e:
+            VAULT_OPERATIONS_TOTAL.labels(operation="write", outcome="failed").inc()
             logger.error(f"Error connecting to Vault at {endpoint}: {e}")
             return {
                 "success": False,

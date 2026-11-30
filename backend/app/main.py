@@ -16,8 +16,12 @@ from app.routes.webhook import router as webhook_router
 from app.routes.incidents import router as incidents_router
 from app.routes.auth import router as auth_router
 from app.routes.phase3 import router as phase3_router
+from app.routes.monitoring import router as monitoring_router
 from app.middleware.rate_limit import RateLimitMiddleware
+from app.middleware.observability import ObservabilityMiddleware
+from app.services.logging_service import configure_structured_logging
 
+configure_structured_logging()
 logger = logging.getLogger(__name__)
 
 
@@ -57,7 +61,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# ── Rate Limiting Middleware (Phase 2) ────────────────────────────────────────
+# ── Observability & Rate Limiting Middleware (Phase 2 & 4) ──────────────────
+app.add_middleware(ObservabilityMiddleware)
 app.add_middleware(RateLimitMiddleware)
 
 # ── CORS (Phase 2: restricted origins in production) ─────────────────────────
@@ -80,6 +85,7 @@ app.include_router(auth_router, prefix="/api/v1")           # Phase 2: auth
 app.include_router(webhook_router, prefix="/webhooks", tags=["GitHub Webhooks"])
 app.include_router(incidents_router, prefix="/api/v1", tags=["Security Incidents"])
 app.include_router(phase3_router, prefix="/api/v1")         # Phase 3: intelligence & remediation
+app.include_router(monitoring_router)                       # Phase 4: metrics, health probes, monitoring API
 
 
 @app.get("/")

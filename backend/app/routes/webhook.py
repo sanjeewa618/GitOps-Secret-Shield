@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import logging
 from typing import List, Dict, Any
 from fastapi import APIRouter, Request, HTTPException, Depends
@@ -13,6 +14,14 @@ from app.services.incident_service import IncidentService
 from app.services.github_service import GitHubService
 from app.services.scanner_service import ScannerService
 from app.services.false_positive_service import FalsePositiveService
+from app.services.logging_service import record_reliability_event
+from app.services.metrics_service import (
+    WEBHOOK_REQUESTS_TOTAL,
+    WEBHOOK_SIGNATURE_FAILURES_TOTAL,
+    WEBHOOK_PROCESSING_DURATION_SECONDS,
+    SECRETS_DETECTED_TOTAL,
+    INCIDENTS_CREATED_TOTAL,
+)
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -36,6 +45,9 @@ async def github_webhook(request: Request, db: Session = Depends(get_db)):
     # 3. Get and verify GitHub signature
     signature = request.headers.get("X-Hub-Signature-256")
     if not signature:
+        WEBHOOK_SIGNATURE_FAILURES_TOTAL.inc()
+        WEBHOOK_REQUESTS_TOTAL.labels(outcome="invalid_signature").inc()
+        record_reliability_event("webhook_signature_missing", "WARNING", "GitHub webhook rejected: missing signature")
         raise HTTPException(
             status_code=401,
             detail="Missing GitHub signature"
@@ -46,10 +58,15 @@ async def github_webhook(request: Request, db: Session = Depends(get_db)):
         secret_token=webhook_secret,
         signature_header=signature
     ):
+        WEBHOOK_SIGNATURE_FAILURES_TOTAL.inc()
+        WEBHOOK_REQUESTS_TOTAL.labels(outcome="invalid_signature").inc()
+        record_reliability_event("webhook_signature_invalid", "WARNING", "GitHub webhook rejected: invalid HMAC signature")
         raise HTTPException(
             status_code=401,
             detail="Invalid GitHub webhook signature"
         )
+
+    wh_start = time.monotonic()
 
     # 4. Identify GitHub Event
     event = request.headers.get("X-GitHub-Event", "ping")
@@ -127,6 +144,9 @@ async def github_webhook(request: Request, db: Session = Depends(get_db)):
                     risk_factors=finding.get("risk_factors"),
                 )
                 incident_obj, created = IncidentService.create_or_get_incident(db, incident_in)
+                SECRETS_DETECTED_TOTAL.labels(severity=(incident_obj.severity or "CRITICAL").upper()).inc()
+                if created:
+                    INCIDENTS_CREATED_TOTAL.labels(severity=(incident_obj.severity or "CRITICAL").upper()).inc()
 
                 persisted_incidents.append({
                     "incident_id": incident_obj.incident_id,
@@ -163,6 +183,14 @@ async def github_webhook(request: Request, db: Session = Depends(get_db)):
                     )
                     await GitHubService.create_commit_comment(repo_name, commit_sha, comment_body)
 
+            WEBHOOK_REQUESTS_TOTAL.labels(outcome="success").inc()
+            WEBHOOK_PROCESSING_DURATION_SECONDS.observe(time.monotonic() - wh_start)
+            record_reliability_event(
+                "secrets_detected",
+                "WARNING",
+                f"Detected {len(persisted_incidents)} exposed secret(s) in push event",
+                {"total_leaks": len(persisted_incidents)},
+            )
             return {
                 "status": "alert_triggered",
                 "event": "push",
@@ -174,6 +202,8 @@ async def github_webhook(request: Request, db: Session = Depends(get_db)):
                 "remediation_status": "rotation_required",
             }
 
+        WEBHOOK_REQUESTS_TOTAL.labels(outcome="success").inc()
+        WEBHOOK_PROCESSING_DURATION_SECONDS.observe(time.monotonic() - wh_start)
         return {
             "status": "clean",
             "event": "push",

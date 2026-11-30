@@ -14,11 +14,11 @@ class Settings(BaseModel):
     GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "")
     
     # HashiCorp Vault
-    VAULT_ADDR: str = os.getenv("VAULT_ADDR", "http://localhost:8200")
+    VAULT_ADDR: str = os.getenv("VAULT_ADDR", "http://127.0.0.1:8200")
     VAULT_TOKEN: str = os.getenv("VAULT_TOKEN", "root")
     
     # Database (Port 5434 to avoid conflict with existing local postgres containers)
-    DATABASE_URL: str = os.getenv("DATABASE_URL", "postgresql+psycopg2://postgres:postgres@localhost:5434/secret_shield")
+    DATABASE_URL: str = os.getenv("DATABASE_URL", "postgresql+psycopg2://postgres:postgres@127.0.0.1:5434/secret_shield")
 
     # JWT Authentication (Phase 2)
     JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "CHANGE_ME_IN_PRODUCTION_JWT_SECRET")

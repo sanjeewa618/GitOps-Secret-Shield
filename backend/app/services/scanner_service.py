@@ -53,7 +53,7 @@ _SNAKE_CASE_IDENT_RE = re.compile(r"^[a-zA-Z]+(?:_[a-zA-Z]+){2,}$")
 _CONTEXT_ASSIGN_RE = re.compile(
     r"(?i)\b([a-z0-9_]*(?:secret|token|key|password|passwd|auth|credential|dsn)[a-z0-9_]*)\s*[:=]\s*['\"]([A-Za-z0-9+/=_\-!@#$%^&*]{12,})['\"]"
 )
-_HIGH_ENTROPY_TOKEN_RE = re.compile(r"\b([A-Za-z0-9+/=_\-]{20,})\b")
+_HIGH_ENTROPY_TOKEN_RE = re.compile(r"\b([A-Za-z0-9+/_\-]{20,}={0,2})\b")
 
 
 class ScannerService:

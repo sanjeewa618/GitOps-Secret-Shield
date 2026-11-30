@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import Dict, Any, Optional, List
 from sqlalchemy.orm import Session
 from app.models.incident import Incident, IncidentStatus
@@ -9,6 +10,8 @@ from app.providers.postgres_provider import PostgreSQLRotationProvider
 from app.providers.mysql_provider import MySQLRotationProvider
 from app.providers.redis_provider import RedisRotationProvider
 from app.providers.mongodb_provider import MongoDBRotationProvider
+from app.services.metrics_service import ROTATION_ATTEMPTS_TOTAL, ROTATION_DURATION_SECONDS
+from app.services.logging_service import record_reliability_event
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +77,7 @@ class RotationService:
                 ),
             )
             logger.info(f"Manual remediation requested for {incident_id} ({incident.detector_name})")
+            ROTATION_ATTEMPTS_TOTAL.labels(provider="manual", outcome="manual_required").inc()
             return {
                 "success": False,
                 "automated": False,
@@ -95,14 +99,23 @@ class RotationService:
             ),
         )
 
+        rot_start = time.monotonic()
         rotation_result = provider.rotate(
             repository=incident.repository,
             incident_id=incident.incident_id,
             detector_name=incident.detector_name,
             metadata=metadata,
         )
+        ROTATION_DURATION_SECONDS.labels(provider=provider.provider_name).observe(time.monotonic() - rot_start)
 
         if rotation_result.get("success"):
+            ROTATION_ATTEMPTS_TOTAL.labels(provider=provider.provider_name, outcome="success").inc()
+            record_reliability_event(
+                "rotation_succeeded",
+                "INFO",
+                f"Credential rotated via {provider.provider_name}",
+                {"provider": provider.provider_name},
+            )
             new_status = rotation_result.get("status", IncidentStatus.ROTATED.value)
             vault_path = rotation_result.get("vault_path")
             notes = rotation_result.get("notes", "Credential rotated successfully.")
@@ -128,6 +141,13 @@ class RotationService:
                 "notes": notes,
             }
         else:
+            ROTATION_ATTEMPTS_TOTAL.labels(provider=provider.provider_name, outcome="failed").inc()
+            record_reliability_event(
+                "rotation_failed",
+                "ERROR",
+                f"Credential rotation failed for provider {provider.provider_name}",
+                {"provider": provider.provider_name},
+            )
             notes = rotation_result.get("notes", "Automated rotation provider failed.")
             updated = IncidentService.update_incident(
                 db,

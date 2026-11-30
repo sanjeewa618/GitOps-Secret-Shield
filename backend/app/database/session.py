@@ -3,11 +3,15 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session
 from app.config.settings import settings
 
+_db_uri = settings.SQLALCHEMY_DATABASE_URI
+_connect_args = {"connect_timeout": 5} if _db_uri.startswith("postgresql") else {}
+
 engine = create_engine(
-    settings.SQLALCHEMY_DATABASE_URI,
+    _db_uri,
     pool_pre_ping=True,
     pool_size=10,
     max_overflow=20,
+    connect_args=_connect_args,
 )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
