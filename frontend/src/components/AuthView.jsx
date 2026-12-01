@@ -370,7 +370,7 @@ export default function AuthView({ initialMode = 'login', onBackHome, onAuthSucc
                 {mode === 'register' && (
                   <div>
                     <label className="block text-xs font-medium text-slate-300 mb-1">
-                      Email Address
+                      GitHub Account Email
                     </label>
                     <input
                       type="email"
@@ -378,7 +378,7 @@ export default function AuthView({ initialMode = 'login', onBackHome, onAuthSucc
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       onBlur={() => setEmailTouched(true)}
-                      placeholder="Enter your real email (name@gmail.com)"
+                      placeholder="Enter your GitHub account email (name@gmail.com)"
                       className={`w-full bg-[#080711]/85 border rounded-xl px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none transition-colors ${
                         liveEmailError
                           ? 'border-rose-500 focus:border-rose-400'

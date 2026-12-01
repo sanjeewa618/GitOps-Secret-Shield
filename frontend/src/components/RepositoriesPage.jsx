@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { api } from '../services/api';
+import RepoExplorerModal from './RepoExplorerModal';
 
 export default function RepositoriesPage({ repositories, user, onRefresh, onOpenAuth }) {
   const [fullName, setFullName] = useState('');
@@ -9,6 +10,7 @@ export default function RepositoriesPage({ repositories, user, onRefresh, onOpen
   const [submitting, setSubmitting] = useState(false);
   const [regResult, setRegResult] = useState(null);
   const [scanningRepoId, setScanningRepoId] = useState(null);
+  const [exploringRepo, setExploringRepo] = useState(null);
   const [liveScanResult, setLiveScanResult] = useState(null);
   const [error, setError] = useState(null);
   const [confirmDisconnectId, setConfirmDisconnectId] = useState(null);
@@ -96,12 +98,24 @@ export default function RepositoriesPage({ repositories, user, onRefresh, onOpen
   return (
     <div className="space-y-6 animate-fade-up">
       {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-        <div>
-          <h1 className="text-2xl font-extrabold text-white">Repository Security Registry</h1>
-          <p className="text-[13px] text-slate-300 mt-0.5">
-            Connect GitHub repositories, configure detection policies, and scan source code &amp; commits for exposed credentials.
-          </p>
+      <div className="rounded-2xl bg-gradient-to-r from-[#16122c] via-[#120f24] to-[#16122c] border border-violet-500/20 px-6 py-5 shadow-lg shadow-black/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start sm:items-center gap-3.5">
+          <div className="w-11 h-11 rounded-xl bg-violet-500/15 border border-violet-400/30 flex items-center justify-center text-violet-300 shrink-0 shadow-inner shadow-violet-500/10">
+            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+            </svg>
+          </div>
+          <div>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h1 className="text-2xl font-extrabold text-white tracking-tight">Repository Security Registry</h1>
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-400/30">
+                Live GitHub Sync
+              </span>
+            </div>
+            <p className="text-[13.5px] text-slate-200 mt-1 leading-relaxed">
+              Connect GitHub repositories, configure detection policies, and scan source code &amp; commits for exposed credentials.
+            </p>
+          </div>
         </div>
       </div>
 
@@ -360,6 +374,16 @@ export default function RepositoriesPage({ repositories, user, onRefresh, onOpen
                         {r.connection_status === 'connected' && (
                           <div className="inline-flex items-center justify-end gap-2">
                             <button
+                              onClick={() => setExploringRepo(r)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-100 border border-white/[0.12] font-medium text-xs whitespace-nowrap transition-colors"
+                            >
+                              <svg className="w-3.5 h-3.5 text-violet-300 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
+                              </svg>
+                              <span>Explore</span>
+                            </button>
+
+                            <button
                               onClick={() => handleScanGithubRepo(r)}
                               disabled={scanningRepoId === r.id}
                               className="btn-violet inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-white font-semibold text-xs whitespace-nowrap disabled:opacity-50"
@@ -434,6 +458,14 @@ gss status`}
           </div>
         </div>
       </div>
+
+      {exploringRepo && (
+        <RepoExplorerModal
+          repo={exploringRepo}
+          onClose={() => setExploringRepo(null)}
+          onRefresh={onRefresh}
+        />
+      )}
     </div>
   );
 }

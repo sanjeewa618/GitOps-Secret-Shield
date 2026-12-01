@@ -307,6 +307,43 @@ export const api = {
     });
   },
 
+  async getRepoTree(repoId, path = '', ref = '', githubToken = '', refresh = false) {
+    const q = new URLSearchParams();
+    if (path) q.set('path', path);
+    if (ref) q.set('ref', ref);
+    if (refresh) q.set('refresh', 'true');
+    const qs = q.toString() ? `?${q.toString()}` : '';
+    const headers = githubToken ? { 'X-GitHub-Token': githubToken } : {};
+    return fetchJSON(`${API_BASE}/api/v1/repositories/${repoId}/tree${qs}`, { headers });
+  },
+
+  async getRepoFile(repoId, path, ref = '', githubToken = '', refresh = false) {
+    const q = new URLSearchParams({ path });
+    if (ref) q.set('ref', ref);
+    if (refresh) q.set('refresh', 'true');
+    const headers = githubToken ? { 'X-GitHub-Token': githubToken } : {};
+    return fetchJSON(`${API_BASE}/api/v1/repositories/${repoId}/file?${q.toString()}`, { headers });
+  },
+
+  async getRepoCommits(repoId, branch = '', githubToken = '') {
+    const q = branch ? `?branch=${encodeURIComponent(branch)}` : '';
+    const headers = githubToken ? { 'X-GitHub-Token': githubToken } : {};
+    return fetchJSON(`${API_BASE}/api/v1/repositories/${repoId}/commits${q}`, { headers });
+  },
+
+  async getRepoPulls(repoId, state = 'all', githubToken = '') {
+    const q = `?state=${encodeURIComponent(state)}`;
+    const headers = githubToken ? { 'X-GitHub-Token': githubToken } : {};
+    return fetchJSON(`${API_BASE}/api/v1/repositories/${repoId}/pulls${q}`, { headers });
+  },
+
+  async createRemediationPR(repoId, payload) {
+    return fetchJSON(`${API_BASE}/api/v1/repositories/${repoId}/remediate-pr`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   async getGitHubAppStatus() {
     return fetchJSON(`${API_BASE}/api/v1/github-app/status`);
   },

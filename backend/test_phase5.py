@@ -419,3 +419,62 @@ class TestLiveGitHubRepositoryScanning:
         assert client.get(f"/api/v1/repositories/{repo_id}/status", headers=headers).json()["protection_status"] == "at_risk"
 
 
+class TestRepoExplorerAndFixPR:
+    def test_explorer_tree_file_commits_pulls_and_tenant_isolation(self):
+        import base64
+        from unittest.mock import patch, MagicMock
+
+        headers_a, _ = _register_and_headers("expA")
+        headers_b, _ = _register_and_headers("expB")
+
+        r_repo = client.post("/api/v1/repositories", json={"full_name": f"{TEST_PREFIX}/explorer-repo"}, headers=headers_a)
+        assert r_repo.status_code == 201
+        repo_id = r_repo.json()["repository"]["id"]
+
+        # Tenant isolation: User B cannot browse User A's repo
+        assert client.get(f"/api/v1/repositories/{repo_id}/tree", headers=headers_b).status_code == 403
+        assert client.get(f"/api/v1/repositories/{repo_id}/file?path=README.md", headers=headers_b).status_code == 403
+        # Path traversal rejected
+        assert client.get(f"/api/v1/repositories/{repo_id}/tree?path=../etc", headers=headers_a).status_code == 400
+
+        syn_secret = "".join(["ghp_", "A1B2C3", "D4E5F6", "G7H8I9", "J0K1L2", "M3N4O5", "P6Q7R8"])
+        encoded_file = base64.b64encode(f"print('ok')\nTOKEN={syn_secret}\n".encode("utf-8")).decode("ascii")
+
+        def fake_httpx_get(url, *args, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            if url.endswith("/contents"):
+                resp.json.return_value = [
+                    {"name": "src", "path": "src", "type": "dir", "size": 0, "sha": "abc1234567"},
+                    {"name": ".env", "path": ".env", "type": "file", "size": 52, "sha": "def1234567"},
+                ]
+            elif "/contents/.env" in url:
+                resp.json.return_value = {"type": "file", "size": 52, "sha": "def1234567", "content": encoded_file}
+            elif url.endswith("/commits"):
+                resp.json.return_value = [{"sha": "111222333444", "commit": {"message": "add config", "author": {"name": "dev", "date": "2026-12-01T10:00:00Z"}}, "html_url": "https://github.com/x/y/commit/111"}]
+            elif url.endswith("/pulls"):
+                resp.json.return_value = [{"number": 7, "title": "Fix secret", "state": "open", "merged_at": None, "user": {"login": "dev"}, "head": {"ref": "fix"}, "base": {"ref": "main"}, "created_at": "2026-12-01T10:00:00Z", "html_url": "https://github.com/x/y/pull/7"}]
+            return resp
+
+        with patch("app.routes.repositories.httpx.get", side_effect=fake_httpx_get):
+            t_res = client.get(f"/api/v1/repositories/{repo_id}/tree", headers=headers_a)
+            assert t_res.status_code == 200
+            assert t_res.json()["entries"][0]["type"] == "dir"
+
+            f_res = client.get(f"/api/v1/repositories/{repo_id}/file?path=.env", headers=headers_a)
+            assert f_res.status_code == 200
+            f_data = f_res.json()
+            assert len(f_data["findings"]) == 1
+            assert f_data["lines"][1]["flagged"] is True
+            assert syn_secret not in json.dumps(f_data)  # Raw secret masked in preview!
+
+            c_res = client.get(f"/api/v1/repositories/{repo_id}/commits", headers=headers_a)
+            assert c_res.status_code == 200
+            assert c_res.json()["commits"][0]["short_sha"] == "1112223"
+
+            p_res = client.get(f"/api/v1/repositories/{repo_id}/pulls", headers=headers_a)
+            assert p_res.status_code == 200
+            assert p_res.json()["pulls"][0]["number"] == 7
+
+
+

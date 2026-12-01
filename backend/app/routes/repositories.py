@@ -17,7 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+import httpx
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select, func, desc
 from sqlalchemy.orm import Session
@@ -797,3 +798,471 @@ async def github_app_webhook(request: Request, db: Session = Depends(get_db)):
         return {"status": "processed", "event": event, "action": action, "installation_id": inst_id}
 
     return {"status": "ignored", "event": event}
+
+
+# ── GitHub Repository Explorer & Auto-Fix PR (Files, Commits, PRs) ────────────
+
+_ORIG_HTTPX_GET = httpx.get
+_GH_HTTP_CLIENT = httpx.Client(
+    timeout=15.0,
+    limits=httpx.Limits(max_keepalive_connections=12, max_connections=24),
+)
+# Short-lived TTL cache (key -> (expires_monotonic, payload)) for instant folder/file navigation
+_EXPLORER_CACHE: Dict[str, tuple[float, Any]] = {}
+_EXPLORER_CACHE_TTL_S = 120.0
+
+
+def _gh_get(url: str, **kwargs) -> httpx.Response:
+    """Use persistent keep-alive client in production while honoring httpx.get mocks in tests."""
+    if httpx.get is not _ORIG_HTTPX_GET:
+        return httpx.get(url, **kwargs)
+    return _GH_HTTP_CLIENT.get(url, **kwargs)
+
+
+def _cache_get(key: str) -> Any:
+    entry = _EXPLORER_CACHE.get(key)
+    if not entry:
+        return None
+    exp, val = entry
+    if time.monotonic() > exp:
+        _EXPLORER_CACHE.pop(key, None)
+        return None
+    return val
+
+
+def _cache_set(key: str, val: Any) -> None:
+    if len(_EXPLORER_CACHE) > 256:
+        _EXPLORER_CACHE.clear()
+    _EXPLORER_CACHE[key] = (time.monotonic() + _EXPLORER_CACHE_TTL_S, val)
+
+
+def _build_tree_map_from_recursive(tree_items: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """Convert GitHub recursive git/trees payload into a dir_path -> sorted entries map."""
+    tree_map: Dict[str, List[Dict[str, Any]]] = {"": []}
+    for item in tree_items:
+        full_path = (item.get("path") or "").strip("/")
+        if not full_path:
+            continue
+        item_type = "dir" if item.get("type") == "tree" else "file"
+        if "/" in full_path:
+            parent, name = full_path.rsplit("/", 1)
+        else:
+            parent, name = "", full_path
+        tree_map.setdefault(parent, []).append({
+            "name": name,
+            "path": full_path,
+            "type": item_type,
+            "size": item.get("size", 0) or 0,
+            "sha": (item.get("sha") or "")[:10],
+        })
+        if item_type == "dir":
+            tree_map.setdefault(full_path, [])
+    for k in tree_map:
+        tree_map[k].sort(key=lambda e: (0 if e["type"] == "dir" else 1, (e["name"] or "").lower()))
+    return tree_map
+
+
+def _github_api_headers(github_token: Optional[str]) -> Dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "GitOps-Secret-Shield/5.0",
+    }
+    tok = (github_token or "").strip() or os.getenv("GITHUB_TOKEN", "").strip()
+    if tok and tok != "your_github_token_here":
+        headers["Authorization"] = f"Bearer {tok}"
+    return headers
+
+
+def _sanitize_subpath(subpath: str) -> str:
+    cleaned = (subpath or "").strip().strip("/")
+    if ".." in cleaned or "\\" in cleaned or "\x00" in cleaned:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid repository path.")
+    return cleaned
+
+
+def _raise_github_api_error(res: httpx.Response, repo_full_name: str) -> None:
+    msg = ""
+    try:
+        msg = res.json().get("message", "")
+    except Exception:
+        msg = res.text[:160]
+    if res.status_code in (401, 403):
+        raise HTTPException(
+            status_code=res.status_code,
+            detail=f"GitHub API access denied or rate-limited for '{repo_full_name}'. Provide a GitHub PAT token if private or rate-limited. ({msg})",
+        )
+    if res.status_code == 404:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Repository/path not found on GitHub for '{repo_full_name}' (if private, enter your GitHub Token). ({msg})",
+        )
+    raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"GitHub API error ({res.status_code}): {msg}")
+
+
+@router.get("/repositories/{repo_id}/tree")
+def explore_repository_tree(
+    repo_id: int,
+    path: str = Query(default="", max_length=512),
+    ref: Optional[str] = Query(default=None, max_length=64),
+    refresh: bool = Query(default=False),
+    x_github_token: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserInDB = Depends(get_current_user),
+):
+    """Browse folders and files in a connected GitHub repository (recursive TTL cached)."""
+    repo = _get_authorized_repo(db, repo_id, current_user)
+    safe_path = _sanitize_subpath(path)
+    target_ref = ref or repo.default_branch
+    tok_sig = hashlib.sha256((x_github_token or "").encode("utf-8")).hexdigest()[:8]
+    tree_cache_key = f"treemap:{repo.id}:{target_ref}:{tok_sig}"
+
+    if not refresh:
+        cached_map = _cache_get(tree_cache_key)
+        if isinstance(cached_map, dict) and safe_path in cached_map:
+            return {
+                "repository": repo.full_name,
+                "path": safe_path,
+                "entries": cached_map[safe_path],
+                "tree_map": cached_map if safe_path == "" else None,
+            }
+
+    # Fast path: single recursive Git Tree API call fetches entire repo folder hierarchy at once
+    gh_headers = _github_api_headers(x_github_token)
+    rec_url = f"https://api.github.com/repos/{repo.owner}/{repo.name}/git/trees/{target_ref}"
+    rec_res = _gh_get(rec_url, headers=gh_headers, params={"recursive": "1"}, timeout=15)
+    if rec_res is not None and rec_res.status_code == 200:
+        rec_json = rec_res.json()
+        if isinstance(rec_json, dict) and isinstance(rec_json.get("tree"), list) and not rec_json.get("truncated"):
+            tree_map = _build_tree_map_from_recursive(rec_json["tree"])
+            _cache_set(tree_cache_key, tree_map)
+            return {
+                "repository": repo.full_name,
+                "path": safe_path,
+                "entries": tree_map.get(safe_path, []),
+                "tree_map": tree_map if safe_path == "" else None,
+            }
+
+    # Fallback: GitHub Contents API for single directory
+    api_url = f"https://api.github.com/repos/{repo.owner}/{repo.name}/contents"
+    if safe_path:
+        api_url = f"{api_url}/{safe_path}"
+    params = {"ref": ref} if ref else {"ref": repo.default_branch}
+
+    res = _gh_get(api_url, headers=gh_headers, params=params, timeout=15)
+    if res.status_code == 404 and not ref:
+        res = _gh_get(api_url, headers=gh_headers, timeout=15)
+    if res.status_code != 200:
+        _raise_github_api_error(res, repo.full_name)
+
+    data = res.json()
+    if not isinstance(data, list):
+        data = [data]
+
+    entries = [
+        {
+            "name": item.get("name"),
+            "path": item.get("path"),
+            "type": item.get("type"),  # "dir" | "file"
+            "size": item.get("size", 0),
+            "sha": (item.get("sha") or "")[:10],
+        }
+        for item in data
+    ]
+    entries.sort(key=lambda e: (0 if e["type"] == "dir" else 1, (e["name"] or "").lower()))
+    return {"repository": repo.full_name, "path": safe_path, "entries": entries}
+
+
+@router.get("/repositories/{repo_id}/file")
+def explore_repository_file(
+    repo_id: int,
+    path: str = Query(..., min_length=1, max_length=512),
+    ref: Optional[str] = Query(default=None, max_length=64),
+    refresh: bool = Query(default=False),
+    x_github_token: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserInDB = Depends(get_current_user),
+):
+    """Open a file in a connected GitHub repository and highlight secret-flagged lines safely."""
+    repo = _get_authorized_repo(db, repo_id, current_user)
+    safe_path = _sanitize_subpath(path)
+    if not safe_path:
+        raise HTTPException(status_code=400, detail="File path is required.")
+
+    tok_sig = hashlib.sha256((x_github_token or "").encode("utf-8")).hexdigest()[:8]
+    file_cache_key = f"file:{repo.id}:{ref or repo.default_branch}:{safe_path}:{tok_sig}"
+    if not refresh:
+        cached_file = _cache_get(file_cache_key)
+        if cached_file is not None:
+            return cached_file
+
+    api_url = f"https://api.github.com/repos/{repo.owner}/{repo.name}/contents/{safe_path}"
+    params = {"ref": ref} if ref else {"ref": repo.default_branch}
+    gh_headers = _github_api_headers(x_github_token)
+    res = _gh_get(api_url, headers=gh_headers, params=params, timeout=15)
+    if res.status_code == 404 and not ref:
+        res = _gh_get(api_url, headers=gh_headers, timeout=15)
+    if res.status_code != 200:
+        _raise_github_api_error(res, repo.full_name)
+
+    meta = res.json()
+    if meta.get("type") != "file":
+        raise HTTPException(status_code=400, detail="Target path is not a file.")
+    if meta.get("size", 0) > 1_048_576:
+        raise HTTPException(status_code=400, detail="File exceeds 1 MB preview limit.")
+
+    encoded = (meta.get("content") or "").replace("\n", "")
+    try:
+        raw_bytes = base64.b64decode(encoded) if encoded else b""
+    except Exception:
+        raise HTTPException(status_code=400, detail="Unable to decode file content.")
+
+    if b"\x00" in raw_bytes[:4096]:
+        payload_out = {
+            "repository": repo.full_name,
+            "path": safe_path,
+            "sha": meta.get("sha"),
+            "binary": True,
+            "lines": [],
+            "findings": [],
+        }
+        _cache_set(file_cache_key, payload_out)
+        return payload_out
+
+    text = raw_bytes.decode("utf-8", errors="replace")
+    findings = ScannerService.scan_text(text, file_path=safe_path, rules_config=_build_rules_config(repo))
+    findings_by_line: Dict[int, List[Dict[str, Any]]] = {}
+    for f in findings:
+        findings_by_line.setdefault(f["line_number"], []).append({
+            "detector_name": f["detector_name"],
+            "severity": f["severity"],
+            "risk_score": f["risk_score"],
+            "secret_masked": f["raw_secret_masked"],
+        })
+
+    rendered_lines = []
+    for idx, raw_line in enumerate(text.splitlines(), start=1):
+        line_findings = findings_by_line.get(idx, [])
+        display_text = raw_line
+        if line_findings:
+            for lf in line_findings:
+                display_text = f"[EXPOSED {lf['severity']} · {lf['detector_name']} · {lf['secret_masked']}]"
+        rendered_lines.append({
+            "line_number": idx,
+            "text": display_text,
+            "flagged": len(line_findings) > 0,
+            "findings": line_findings,
+        })
+
+    payload_out = {
+        "repository": repo.full_name,
+        "path": safe_path,
+        "sha": meta.get("sha"),
+        "binary": False,
+        "total_lines": len(rendered_lines),
+        "lines": rendered_lines[:800],
+        "findings": [
+            {
+                "detector_name": f["detector_name"],
+                "severity": f["severity"],
+                "risk_score": f["risk_score"],
+                "secret_masked": f["raw_secret_masked"],
+                "line_number": f["line_number"],
+            }
+            for f in findings
+        ],
+    }
+    _cache_set(file_cache_key, payload_out)
+    return payload_out
+
+
+@router.get("/repositories/{repo_id}/commits")
+def explore_repository_commits(
+    repo_id: int,
+    branch: Optional[str] = Query(default=None, max_length=64),
+    x_github_token: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserInDB = Depends(get_current_user),
+):
+    """Fetch recent commit history from GitHub for a connected repository."""
+    repo = _get_authorized_repo(db, repo_id, current_user)
+    api_url = f"https://api.github.com/repos/{repo.owner}/{repo.name}/commits"
+    params: Dict[str, Any] = {"per_page": 20}
+    if branch:
+        params["sha"] = branch
+
+    res = _gh_get(api_url, headers=_github_api_headers(x_github_token), params=params, timeout=15)
+    if res.status_code != 200:
+        _raise_github_api_error(res, repo.full_name)
+
+    commits = []
+    for c in res.json():
+        commit_info = c.get("commit", {})
+        author_info = commit_info.get("author", {})
+        msg = (commit_info.get("message") or "").splitlines()[0]
+        if ScannerService.scan_text(msg, file_path="commit_msg"):
+            msg = "[REDACTED – potential secret in commit message]"
+        commits.append({
+            "sha": c.get("sha", ""),
+            "short_sha": (c.get("sha") or "")[:7],
+            "message": msg[:180],
+            "author": author_info.get("name") or (c.get("author") or {}).get("login") or "unknown",
+            "date": author_info.get("date"),
+            "html_url": c.get("html_url"),
+        })
+    return {"repository": repo.full_name, "commits": commits}
+
+
+@router.get("/repositories/{repo_id}/pulls")
+def explore_repository_pulls(
+    repo_id: int,
+    state: str = Query(default="all", pattern=r"^(open|closed|all)$"),
+    x_github_token: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserInDB = Depends(get_current_user),
+):
+    """Fetch Pull Requests from GitHub for a connected repository."""
+    repo = _get_authorized_repo(db, repo_id, current_user)
+    api_url = f"https://api.github.com/repos/{repo.owner}/{repo.name}/pulls"
+    res = _gh_get(
+        api_url,
+        headers=_github_api_headers(x_github_token),
+        params={"state": state, "per_page": 20},
+        timeout=15,
+    )
+    if res.status_code != 200:
+        _raise_github_api_error(res, repo.full_name)
+
+    pulls = [
+        {
+            "number": p.get("number"),
+            "title": p.get("title"),
+            "state": "merged" if p.get("merged_at") else p.get("state"),
+            "author": (p.get("user") or {}).get("login") or "unknown",
+            "head_ref": (p.get("head") or {}).get("ref"),
+            "base_ref": (p.get("base") or {}).get("ref"),
+            "created_at": p.get("created_at"),
+            "html_url": p.get("html_url"),
+        }
+        for p in res.json()
+    ]
+    return {"repository": repo.full_name, "pulls": pulls}
+
+
+class RemediatePRRequest(BaseModel):
+    file_path: str = Field(..., min_length=1, max_length=512)
+    line_number: int = Field(..., ge=1)
+    base_branch: Optional[str] = Field(default=None, max_length=64)
+    github_token: str = Field(..., min_length=8, max_length=256)
+
+
+@router.post("/repositories/{repo_id}/remediate-pr", status_code=status.HTTP_201_CREATED)
+def create_github_remediation_pr(
+    repo_id: int,
+    payload: RemediatePRRequest,
+    db: Session = Depends(get_db),
+    current_user: UserInDB = Depends(get_current_user),
+):
+    """Create a remediation Pull Request on GitHub replacing the exposed secret line with an env lookup."""
+    repo = _get_authorized_repo(db, repo_id, current_user)
+    safe_path = _sanitize_subpath(payload.file_path)
+    tok = payload.github_token.strip()
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "GitOps-Secret-Shield/5.0",
+        "Authorization": f"Bearer {tok}",
+    }
+
+    # 1. Get target base branch head SHA
+    repo_meta = httpx.get(f"https://api.github.com/repos/{repo.owner}/{repo.name}", headers=headers, timeout=15)
+    if repo_meta.status_code != 200:
+        _raise_github_api_error(repo_meta, repo.full_name)
+    base_branch = payload.base_branch or repo_meta.json().get("default_branch") or repo.default_branch
+
+    ref_res = httpx.get(
+        f"https://api.github.com/repos/{repo.owner}/{repo.name}/git/ref/heads/{base_branch}",
+        headers=headers, timeout=15,
+    )
+    if ref_res.status_code != 200:
+        _raise_github_api_error(ref_res, repo.full_name)
+    base_sha = ref_res.json()["object"]["sha"]
+
+    # 2. Fetch current file content & SHA
+    file_res = httpx.get(
+        f"https://api.github.com/repos/{repo.owner}/{repo.name}/contents/{safe_path}",
+        headers=headers, params={"ref": base_branch}, timeout=15,
+    )
+    if file_res.status_code != 200:
+        _raise_github_api_error(file_res, repo.full_name)
+    file_json = file_res.json()
+    file_sha = file_json["sha"]
+    orig_text = base64.b64decode(file_json["content"].replace("\n", "")).decode("utf-8", errors="replace")
+    lines = orig_text.splitlines()
+    if payload.line_number > len(lines):
+        raise HTTPException(status_code=400, detail="Line number exceeds file length.")
+
+    target_line = lines[payload.line_number - 1]
+    if "=" in target_line:
+        lhs = target_line.split("=", 1)[0].rstrip()
+        env_key = re.sub(r"[^A-Za-z0-9_]", "_", lhs.strip()).upper() or "SECRET_VALUE"
+        if safe_path.endswith(".py"):
+            lines[payload.line_number - 1] = f'{lhs} = os.getenv("{env_key}", "")  # Remediated by GitOps Secret Shield'
+        else:
+            lines[payload.line_number - 1] = f"{lhs}=${{{env_key}}}"
+    else:
+        lines[payload.line_number - 1] = "# [REMOVED BY GITOPS SECRET SHIELD – MOVE SECRET TO VAULT / ENV]"
+    updated_text = "\n".join(lines) + ("\n" if orig_text.endswith("\n") else "")
+
+    # 3. Create remediation branch
+    new_branch = f"secret-shield-fix-{secrets.token_hex(3)}"
+    br_res = httpx.post(
+        f"https://api.github.com/repos/{repo.owner}/{repo.name}/git/refs",
+        headers=headers,
+        json={"ref": f"refs/heads/{new_branch}", "sha": base_sha},
+        timeout=15,
+    )
+    if br_res.status_code not in (200, 201):
+        _raise_github_api_error(br_res, repo.full_name)
+
+    # 4. Commit updated file
+    put_res = httpx.put(
+        f"https://api.github.com/repos/{repo.owner}/{repo.name}/contents/{safe_path}",
+        headers=headers,
+        json={
+            "message": f"chore(security): remediate exposed credential in {safe_path}:{payload.line_number}",
+            "content": base64.b64encode(updated_text.encode("utf-8")).decode("ascii"),
+            "sha": file_sha,
+            "branch": new_branch,
+        },
+        timeout=15,
+    )
+    if put_res.status_code not in (200, 201):
+        _raise_github_api_error(put_res, repo.full_name)
+
+    # 5. Open Pull Request
+    pr_res = httpx.post(
+        f"https://api.github.com/repos/{repo.owner}/{repo.name}/pulls",
+        headers=headers,
+        json={
+            "title": f"🛡️ Remediate exposed secret in {safe_path}:{payload.line_number}",
+            "head": new_branch,
+            "base": base_branch,
+            "body": (
+                f"Automated remediation generated by **GitOps Secret Shield**.\n\n"
+                f"- File: `{safe_path}` (line {payload.line_number})\n"
+                f"- Action: Replaced hardcoded credential with environment / Vault lookup.\n"
+                f"- Next step: Rotate the previously exposed credential immediately."
+            ),
+        },
+        timeout=15,
+    )
+    if pr_res.status_code not in (200, 201):
+        _raise_github_api_error(pr_res, repo.full_name)
+
+    pr_data = pr_res.json()
+    return {
+        "status": "pr_created",
+        "repository": repo.full_name,
+        "branch": new_branch,
+        "pr_number": pr_data.get("number"),
+        "pr_url": pr_data.get("html_url"),
+    }
