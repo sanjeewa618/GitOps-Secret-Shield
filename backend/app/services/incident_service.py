@@ -52,6 +52,8 @@ class IncidentService:
             risk_factors=incident_in.risk_factors,
             is_false_positive=incident_in.is_false_positive or False,
             false_positive_reason=incident_in.false_positive_reason,
+            owner_user_id=incident_in.owner_user_id,
+            repository_id=incident_in.repository_id,
         )
 
         db.add(db_incident)
@@ -78,10 +80,17 @@ class IncidentService:
         repository: Optional[str] = None,
         status: Optional[str] = None,
         severity: Optional[str] = None,
+        owner_user_id: Optional[int] = None,
+        include_all: bool = True,
     ) -> Tuple[List[Incident], int]:
-        """List incidents with filtering and pagination."""
+        """List incidents with filtering, pagination, and optional tenant isolation."""
         query = select(Incident)
 
+        if not include_all:
+            if owner_user_id is not None:
+                query = query.where(Incident.owner_user_id == owner_user_id)
+            else:
+                query = query.where(Incident.owner_user_id.is_(None))
         if repository:
             query = query.where(Incident.repository == repository)
         if status:
@@ -113,13 +122,25 @@ class IncidentService:
         return incident
 
     @staticmethod
-    def get_dashboard_stats(db: Session) -> Dict[str, Any]:
-        """Compute aggregate statistics for the security dashboard."""
-        total = db.scalar(select(func.count(Incident.id))) or 0
-        critical = db.scalar(select(func.count(Incident.id)).where(Incident.severity == "CRITICAL")) or 0
-        resolved = db.scalar(select(func.count(Incident.id)).where(Incident.status == IncidentStatus.RESOLVED.value)) or 0
+    def get_dashboard_stats(
+        db: Session,
+        owner_user_id: Optional[int] = None,
+        include_all: bool = True,
+    ) -> Dict[str, Any]:
+        """Compute aggregate statistics for the security dashboard (tenant-scoped when requested)."""
+        base_filter = []
+        if not include_all:
+            if owner_user_id is not None:
+                base_filter.append(Incident.owner_user_id == owner_user_id)
+            else:
+                base_filter.append(Incident.owner_user_id.is_(None))
+
+        total = db.scalar(select(func.count(Incident.id)).where(*base_filter)) or 0
+        critical = db.scalar(select(func.count(Incident.id)).where(*base_filter, Incident.severity == "CRITICAL")) or 0
+        resolved = db.scalar(select(func.count(Incident.id)).where(*base_filter, Incident.status == IncidentStatus.RESOLVED.value)) or 0
         pending_rotations = db.scalar(
             select(func.count(Incident.id)).where(
+                *base_filter,
                 Incident.status.in_([
                     IncidentStatus.ROTATION_REQUIRED.value,
                     IncidentStatus.ROTATION_IN_PROGRESS.value
@@ -129,13 +150,13 @@ class IncidentService:
 
         # By Severity
         sev_counts = db.execute(
-            select(Incident.severity, func.count(Incident.id)).group_by(Incident.severity)
+            select(Incident.severity, func.count(Incident.id)).where(*base_filter).group_by(Incident.severity)
         ).all()
         by_severity = {row[0]: row[1] for row in sev_counts}
 
         # By Repository
         repo_counts = db.execute(
-            select(Incident.repository, func.count(Incident.id)).group_by(Incident.repository)
+            select(Incident.repository, func.count(Incident.id)).where(*base_filter).group_by(Incident.repository)
         ).all()
         by_repository = {row[0]: row[1] for row in repo_counts}
 

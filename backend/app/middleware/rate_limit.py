@@ -56,10 +56,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         client_ip = _get_client_ip(request)
         now = time.monotonic()
-        window = _request_log[client_ip]
 
-        # Determine which limit applies
-        limit = RATE_LIMIT_AUTH_REQUESTS if _is_auth_path(request.url.path) else RATE_LIMIT_REQUESTS
+        # Isolate buckets so normal API/telemetry calls never exhaust strict /auth brute-force limits
+        if request.url.path.endswith("/auth/captcha"):
+            bucket_key = f"{client_ip}:captcha"
+            limit = max(30, RATE_LIMIT_REQUESTS)
+        elif _is_auth_path(request.url.path):
+            bucket_key = f"{client_ip}:auth"
+            limit = RATE_LIMIT_AUTH_REQUESTS
+        else:
+            bucket_key = f"{client_ip}:api"
+            limit = RATE_LIMIT_REQUESTS
+
+        window = _request_log[bucket_key]
 
         # Evict timestamps outside the current window
         while window and now - window[0] > RATE_LIMIT_WINDOW_S:

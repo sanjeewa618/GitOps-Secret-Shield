@@ -1,0 +1,118 @@
+groups:
+  - name: gitops_secret_shield_alerts
+    rules:
+      - alert: BackendUnavailable
+        expr: up{job="gitops-secret-shield-backend"} == 0 or secret_shield_app_process_healthy == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: backend
+        annotations:
+          summary: "GitOps Secret Shield backend is unavailable"
+          description: "The FastAPI backend metrics target has been unreachable for more than 1 minute."
+
+      - alert: PostgreSQLUnavailable
+        expr: secret_shield_dependency_up{dependency="postgres"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: postgres
+        annotations:
+          summary: "PostgreSQL database dependency is unavailable"
+          description: "Backend readiness/metrics probe reports PostgreSQL connectivity is down for > 1 minute."
+
+      - alert: VaultUnavailable
+        expr: secret_shield_dependency_up{dependency="vault"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: vault
+        annotations:
+          summary: "HashiCorp Vault dependency is unavailable"
+          description: "HashiCorp Vault health probe has failed or is sealed/unreachable for > 1 minute."
+
+      - alert: HighHTTP5xxErrorRate
+        expr: |
+          (
+            sum(rate(secret_shield_http_requests_total{status_code=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(secret_shield_http_requests_total[5m])), 0.001)
+          ) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+          service: backend
+        annotations:
+          summary: "High HTTP 5xx error rate detected (> 5%)"
+          description: "More than 5% of API requests are returning 5xx responses over the last 5 minutes."
+
+      - alert: HighAPILatency
+        expr: |
+          histogram_quantile(0.95, sum(rate(secret_shield_http_request_duration_seconds_bucket[5m])) by (le)) > 1.5
+        for: 3m
+        labels:
+          severity: warning
+          service: backend
+        annotations:
+          summary: "Elevated API p95 response latency (> 1.5s)"
+          description: "95th percentile HTTP response latency exceeded 1.5 seconds over the last 5 minutes."
+
+      - alert: HighWebhookFailureRate
+        expr: |
+          (
+            sum(rate(secret_shield_webhook_requests_total{outcome="failed"}[5m]))
+            /
+            clamp_min(sum(rate(secret_shield_webhook_requests_total[5m])), 0.001)
+          ) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+          service: webhook
+        annotations:
+          summary: "High GitHub webhook failure rate (> 10%)"
+          description: "GitHub webhook processing failure rate exceeded 10% in the last 5 minutes."
+
+      - alert: InvalidWebhookSignatureSpike
+        expr: increase(secret_shield_webhook_signature_failures_total[5m]) >= 5
+        for: 1m
+        labels:
+          severity: warning
+          service: security
+        annotations:
+          summary: "Spike in invalid GitHub webhook signatures"
+          description: "5 or more invalid/missing webhook signature attempts detected in 5 minutes."
+
+      - alert: HighRotationFailureRate
+        expr: |
+          (
+            sum(rate(secret_shield_rotation_attempts_total{outcome="failed"}[10m]))
+            /
+            clamp_min(sum(rate(secret_shield_rotation_attempts_total[10m])), 0.001)
+          ) > 0.2
+        for: 2m
+        labels:
+          severity: critical
+          service: rotation
+        annotations:
+          summary: "High credential rotation failure rate (> 20%)"
+          description: "More than 20% of automated credential rotation attempts failed over the last 10 minutes."
+
+      - alert: CriticalIncidentSpike
+        expr: increase(secret_shield_incidents_created_total{severity="CRITICAL"}[10m]) >= 5
+        for: 1m
+        labels:
+          severity: critical
+          service: security
+        annotations:
+          summary: "Spike in CRITICAL secret leak incidents"
+          description: "5 or more CRITICAL secret leak incidents were created within the last 10 minutes."
+
+      - alert: MonitoringTargetUnavailable
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: warning
+          service: monitoring
+        annotations:
+          summary: "Prometheus scrape target unavailable"
+          description: "One or more Prometheus scrape targets have been down for more than 2 minutes."

@@ -1,4 +1,8 @@
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const API_BASE =
+  import.meta.env.VITE_API_URL ||
+  (typeof window !== 'undefined' && window.location.port !== '5173'
+    ? window.location.origin
+    : 'http://127.0.0.1:8000');
 
 const TOKEN_KEY = 'secret_shield_jwt';
 
@@ -29,7 +33,18 @@ async function fetchJSON(url, options = {}) {
     let errorDetail = `Request failed: HTTP ${res.status}`;
     try {
       const err = await res.json();
-      errorDetail = err.detail || errorDetail;
+      if (typeof err.detail === 'string') {
+        errorDetail = err.detail;
+      } else if (Array.isArray(err.detail)) {
+        errorDetail = err.detail
+          .map((d) => {
+            const loc = Array.isArray(d.loc) ? d.loc.filter((p) => p !== 'body').join('.') : '';
+            return loc ? `${loc}: ${d.msg}` : d.msg;
+          })
+          .join(' | ');
+      } else if (err.detail && typeof err.detail === 'object') {
+        errorDetail = err.detail.message || JSON.stringify(err.detail);
+      }
     } catch {
       // ignore
     }
@@ -62,6 +77,51 @@ export const api = {
 
   logout() {
     setStoredToken('');
+  },
+
+  async getCaptcha() {
+    return fetchJSON(`${API_BASE}/api/v1/auth/captcha`);
+  },
+
+  async signupRequestOtp(payload) {
+    return fetchJSON(`${API_BASE}/api/v1/auth/signup/request-otp`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async signupVerifyOtp(payload) {
+    const data = await fetchJSON(`${API_BASE}/api/v1/auth/signup/verify-otp`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    setStoredToken(data.access_token);
+    return data;
+  },
+
+  async loginWithCaptcha(payload) {
+    const data = await fetchJSON(`${API_BASE}/api/v1/auth/login`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    setStoredToken(data.access_token);
+    return data;
+  },
+
+  async loginRequestOtp(payload) {
+    return fetchJSON(`${API_BASE}/api/v1/auth/login/request-otp`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async loginVerifyOtp(payload) {
+    const data = await fetchJSON(`${API_BASE}/api/v1/auth/login/verify-otp`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    setStoredToken(data.access_token);
+    return data;
   },
 
   async getMe() {
@@ -171,5 +231,83 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     });
+  },
+
+  // Phase 4 – Monitoring & Reliability
+  async getHealthLive() {
+    return fetchJSON(`${API_BASE}/health/live`);
+  },
+
+  async getHealthReady() {
+    return fetchJSON(`${API_BASE}/health/ready`);
+  },
+
+  async getMonitoringSummary() {
+    return fetchJSON(`${API_BASE}/api/v1/monitoring/summary`);
+  },
+
+  // Phase 5 – Multi-User, Repositories, Scans & Analytics
+  async register(username, email, password) {
+    const data = await fetchJSON(`${API_BASE}/api/v1/auth/register`, {
+      method: 'POST',
+      body: JSON.stringify({ username, email: email || null, password }),
+    });
+    setStoredToken(data.access_token);
+    return data;
+  },
+
+  async getAnalyticsOverview() {
+    return fetchJSON(`${API_BASE}/api/v1/analytics/overview`);
+  },
+
+  async getRepositories() {
+    return fetchJSON(`${API_BASE}/api/v1/repositories`);
+  },
+
+  async registerRepository(payload) {
+    return fetchJSON(`${API_BASE}/api/v1/repositories`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateRepositoryConfig(repoId, payload) {
+    return fetchJSON(`${API_BASE}/api/v1/repositories/${repoId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async disconnectRepository(repoId) {
+    return fetchJSON(`${API_BASE}/api/v1/repositories/${repoId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async getScans(repositoryId = null) {
+    const q = repositoryId ? `?repository_id=${repositoryId}` : '';
+    return fetchJSON(`${API_BASE}/api/v1/scans${q}`);
+  },
+
+  async getScanDetail(scanId) {
+    return fetchJSON(`${API_BASE}/api/v1/scans/${scanId}`);
+  },
+
+  async runScan(payload) {
+    return fetchJSON(`${API_BASE}/api/v1/scans/run`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async scanGithubRepository(repoId, payload = {}) {
+    return fetchJSON(`${API_BASE}/api/v1/repositories/${repoId}/scan-github`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getGitHubAppStatus() {
+    return fetchJSON(`${API_BASE}/api/v1/github-app/status`);
   },
 };

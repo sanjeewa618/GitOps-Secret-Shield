@@ -145,7 +145,7 @@ jobs:
       - name: Run full test suite
         working-directory: backend
         run: |
-          python -m pytest test_full_suite.py test_phase1.py test_phase2_3.py test_phase2.py test_phase3.py test_phase3_e2e.py \
+          python -m pytest test_full_suite.py test_phase1.py test_phase2_3.py test_phase2.py test_phase3.py test_phase3_e2e.py test_phase4.py test_phase5.py \
             -v --tb=short --no-header --timeout=60 \
             --junit-xml=../test-results.xml
 
@@ -215,6 +215,16 @@ jobs:
           cp .env.example .env.prod
           docker compose -f docker-compose.prod.yml --env-file .env.prod config --quiet
           rm -f .env.prod
+
+      - name: Validate Prometheus & Grafana monitoring configs
+        run: |
+          docker run --rm --entrypoint promtool \
+            -v "${{ github.workspace }}/monitoring/prometheus:/etc/prometheus:ro" \
+            prom/prometheus:v2.53.0 check config /etc/prometheus/prometheus.yml
+          docker run --rm --entrypoint promtool \
+            -v "${{ github.workspace }}/monitoring/prometheus:/etc/prometheus:ro" \
+            prom/prometheus:v2.53.0 check rules /etc/prometheus/alert_rules.yml
+          python3 -c "import json; d=json.load(open('monitoring/grafana/dashboards/secret-shield-monitoring.json', encoding='utf-8')); assert len(d['panels']) >= 10; print('Grafana dashboard JSON valid')"
 
       - name: Pull and start services
         run: |

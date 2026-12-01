@@ -1,0 +1,14 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  group_by: ["alertname", "severity"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 2h
+  receiver: "default-webhook-logger"
+
+receivers:
+  - name: "default-webhook-logger"
+    # Configure email/Slack receivers here when SMTP or Slack webhook credentials are provided.
+    # Leaving external receivers unconfigured prevents accidental credential commits.

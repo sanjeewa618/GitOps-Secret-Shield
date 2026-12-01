@@ -25,6 +25,11 @@ nginx/ssl/*.crt
 temp-test/
 temp-security-test/
 
+# Local-only credentials guide, runtime logs, and database backups
+LOCAL_CREDENTIALS.md
+backups/
+backend/logs/
+
 # Node.js
 node_modules/
 frontend/node_modules/

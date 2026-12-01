@@ -54,6 +54,10 @@ class Incident(Base):
     is_false_positive: Mapped[bool] = mapped_column(Boolean, nullable=True, default=False)
     false_positive_reason: Mapped[str] = mapped_column(Text, nullable=True)
 
+    # Phase 5: Multi-tenant ownership & repository relation (nullable for Phase 1-4 backward compatibility)
+    owner_user_id: Mapped[int] = mapped_column(Integer, nullable=True, index=True)
+    repository_id: Mapped[int] = mapped_column(Integer, nullable=True, index=True)
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 

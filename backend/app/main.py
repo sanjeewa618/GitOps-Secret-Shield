@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Response, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy import text
 from app.database.base import Base
 from app.database.session import engine
@@ -12,11 +12,14 @@ import app.models.incident  # noqa: F401 – ensures models are registered with 
 import app.models.git_history_finding  # noqa: F401
 import app.models.remediation_audit  # noqa: F401
 import app.models.false_positive  # noqa: F401
+import app.models.user  # noqa: F401
+import app.models.repository  # noqa: F401
 from app.routes.webhook import router as webhook_router
 from app.routes.incidents import router as incidents_router
 from app.routes.auth import router as auth_router
 from app.routes.phase3 import router as phase3_router
 from app.routes.monitoring import router as monitoring_router
+from app.routes.repositories import router as repositories_router
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.observability import ObservabilityMiddleware
 from app.services.logging_service import configure_structured_logging
@@ -38,6 +41,9 @@ def _apply_phase3_migrations():
         "ALTER TABLE incidents ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;",
         "ALTER TABLE incidents ADD COLUMN IF NOT EXISTS is_false_positive BOOLEAN DEFAULT FALSE;",
         "ALTER TABLE incidents ADD COLUMN IF NOT EXISTS false_positive_reason TEXT;",
+        "ALTER TABLE incidents ADD COLUMN IF NOT EXISTS owner_user_id INTEGER;",
+        "ALTER TABLE incidents ADD COLUMN IF NOT EXISTS repository_id INTEGER;",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE;",
     ]
     with engine.begin() as conn:
         for stmt in alter_statements:
@@ -85,6 +91,7 @@ app.include_router(auth_router, prefix="/api/v1")           # Phase 2: auth
 app.include_router(webhook_router, prefix="/webhooks", tags=["GitHub Webhooks"])
 app.include_router(incidents_router, prefix="/api/v1", tags=["Security Incidents"])
 app.include_router(phase3_router, prefix="/api/v1")         # Phase 3: intelligence & remediation
+app.include_router(repositories_router, prefix="/api/v1")   # Phase 5: multi-user repos, scans, github app
 app.include_router(monitoring_router)                       # Phase 4: metrics, health probes, monitoring API
 
 
@@ -126,6 +133,13 @@ if os.path.exists(frontend_dist):
     @app.get("/dashboard")
     def dashboard_redirect():
         return RedirectResponse(url="/dashboard/")
+
+    @app.get("/dashboard/")
+    def dashboard_index():
+        return FileResponse(
+            os.path.join(frontend_dist, "index.html"),
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+        )
 
     app.mount("/dashboard", StaticFiles(directory=frontend_dist, html=True), name="dashboard")
 

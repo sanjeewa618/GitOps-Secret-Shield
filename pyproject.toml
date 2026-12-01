@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gitops-secret-shield-cli"
+version = "5.0.0"
+description = "Universal GitOps Secret Shield CLI (gss) for pre-commit protection and secret scanning"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2.9.0",
+    "python-dotenv>=1.0.0",
+    "httpx>=0.28.0",
+    "sqlalchemy>=2.0.36",
+]
+
+[project.scripts]
+gss = "cli.gss:main"
+
+[tool.setuptools]
+packages = ["cli"]

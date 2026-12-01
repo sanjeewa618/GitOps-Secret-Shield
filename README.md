@@ -108,6 +108,14 @@ flowchart TD
   4. **HashiCorp Vault Inspector**: Structured path explorer and decrypted credential preview.
 - **Deployment**: Integrated directly into FastAPI (`http://localhost:8000/dashboard/`) and also runnable standalone (`cd frontend && npm run dev`).
 
+### Phase 4: Monitoring, Observability, Reliability & Disaster Recovery
+- **Prometheus Metrics (`GET /metrics`)**: Low-cardinality application, security, webhook, rotation, and infrastructure metrics via `prometheus-client` (`app.services.metrics_service`).
+- **Centralized Structured JSON Logging (`app.services.logging_service`)**: Request correlation IDs (`X-Correlation-ID`), rotating file logs (`logs/secret_shield.log`), and strict credential/header redaction.
+- **Health Probes**: `GET /health/live` (liveness) and `GET /health/ready` (PostgreSQL + Vault readiness, returning `503` when a dependency is unavailable).
+- **Grafana & Alertmanager (`monitoring/`)**: Auto-provisioned Prometheus datasource, dark-themed **GitOps Secret Shield – Security & Reliability Monitoring** dashboard (`http://127.0.0.1:3001`), and 10 Prometheus alert rules (`monitoring/prometheus/alert_rules.yml`).
+- **Disaster Recovery (`scripts/`, `docs/DISASTER_RECOVERY.md`)**: Automated `pg_dump -Fc` backup (`scripts/backup_postgres.ps1`) and isolated verification restore (`scripts/restore_postgres.ps1`) plus Vault DR documentation.
+- **React Dashboard**: Added **Monitoring & Reliability** tab (`MonitoringPanel.jsx`) protected by JWT RBAC.
+
 ---
 
 ## 🛠️ Quick Start Guide
@@ -171,10 +179,25 @@ INFO:     Application startup complete.
 ```
 
 #### Accessing Services & Dashboard:
-* **🛡️ Security Dashboard**: [http://localhost:8000/dashboard/](http://localhost:8000/dashboard/) (or [http://127.0.0.1:8000/dashboard/](http://127.0.0.1:8000/dashboard/))
-* **🔄 Root Browser Auto-Redirect**: Navigating directly to `http://localhost:8000` or `http://127.0.0.1:8000` in a web browser automatically issues an HTTP 307 redirect straight to the Security Dashboard `/dashboard/`.
-* **📑 Swagger REST API Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
-* **❤️ Health Check Endpoint**: [http://localhost:8000/health](http://localhost:8000/health)
+* **🛡️ Security Dashboard**: [http://127.0.0.1:8000/dashboard/](http://127.0.0.1:8000/dashboard/)
+* **📊 Grafana Monitoring Dashboard**: [http://127.0.0.1:3001](http://127.0.0.1:3001)
+* **🔥 Prometheus**: [http://127.0.0.1:9090](http://127.0.0.1:9090) *(Targets: `/targets`, Alert Rules: `/alerts`)*
+* **🚨 Alertmanager**: [http://127.0.0.1:9093](http://127.0.0.1:9093)
+* **🔄 Root Browser Auto-Redirect**: Navigating directly to `http://127.0.0.1:8000` in a web browser automatically issues an HTTP 307 redirect straight to `/dashboard/`.
+* **📑 Swagger REST API Docs**: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
+* **❤️ Health Probes & Metrics**: `/health`, `/health/live`, `/health/ready`, `/metrics`
+
+#### 🔐 Environment & Local Credentials Configuration
+> [!IMPORTANT]
+> Never commit passwords or tokens to GitHub. Local development defaults are configured via `backend/.env` (and documented locally in the gitignored `LOCAL_CREDENTIALS.md` file).
+
+| Service / Role | URL | Auth / Config Variable |
+|---|---|---|
+| **Dashboard / API (Admin)** | `http://127.0.0.1:8000/dashboard/` | `ADMIN_PASSWORD` (set in `backend/.env`) |
+| **Dashboard / API (Developer)** | `http://127.0.0.1:8000/dashboard/` | `DEV_PASSWORD` (set in `backend/.env`) |
+| **Grafana UI** | `http://127.0.0.1:3001` | `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` |
+| **HashiCorp Vault** | `http://127.0.0.1:8200` | `VAULT_TOKEN` (set in `backend/.env`) |
+| **PostgreSQL 16** | `127.0.0.1:5434` (`secret_shield`) | `DATABASE_URL` (set in `backend/.env`) |
 
 > [!NOTE]
 > If a blank or white screen appears upon opening the dashboard for the first time, perform a hard refresh (**`Ctrl + F5`**) to clear browser cache and ensure all bundled assets load properly.
@@ -190,7 +213,39 @@ npm run dev
 
 ## 🧪 Verification & Testing
 
-Run the full end-to-end test suite:
+Run all Phase 1–4 automated test suites:
+```powershell
+cd backend
+$env:DATABASE_URL="postgresql+psycopg2://postgres:postgres@127.0.0.1:5434/secret_shield"
+$env:VAULT_ADDR="http://127.0.0.1:8200"
+$env:SKIP_LIVE_API="true"
+.\venv\Scripts\python.exe -m pytest test_phase4.py test_phase3_e2e.py test_phase3.py test_phase2.py test_full_suite.py test_phase1.py test_phase2_3.py -v --tb=short
+```
+*(Set `SKIP_LIVE_API="false"` when the FastAPI backend is running on port `8000` to also run live HTTP/rate-limit/auth tests.)*
+
+### Quick Phase 4 Live Verification Commands
+1. **React Cyber SOC Dashboard (`📊 Monitoring & Reliability`):**
+   - Open `http://127.0.0.1:8000/dashboard/` → click **Monitoring & Reliability**.
+   - Verify **Liveness (`ALIVE`)** and **Readiness (`READY`)** badges.
+   - Sign in with your configured `admin` or `developer` credentials to inspect **Dependencies (`PG` & `Vault`)**, **HTTP Traffic**, **Webhook Pipeline**, **Rotation Reliability** cards, and **Recent Sanitized Reliability Events**.
+2. **CLI Health, Metrics, Logs & DR Verification:**
+```powershell
+# Health probes & Prometheus metrics
+Invoke-RestMethod "http://127.0.0.1:8000/health/live"
+Invoke-RestMethod "http://127.0.0.1:8000/health/ready"
+(Invoke-WebRequest "http://127.0.0.1:8000/metrics" -UseBasicParsing).Content | Select-String "secret_shield_" | Select-Object -First 15
+
+# Structured JSON logs
+Get-Content ".\backend\logs\secret_shield.log" -Tail 10
+
+# PostgreSQL backup & isolated restore verification
+.\scripts\backup_postgres.ps1
+$latest = (Get-ChildItem .\backups\postgres\secret_shield_*.dump | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+.\scripts\restore_postgres.ps1 -BackupFile $latest -TargetDb secret_shield_restore_test
+docker exec secret-shield-postgres psql -U postgres -d postgres -c "DROP DATABASE IF EXISTS secret_shield_restore_test;"
+```
+
+Run the original Phase 1 end-to-end test suite:
 ```powershell
 $env:PYTHONPATH="backend"
 python backend/test_full_suite.py

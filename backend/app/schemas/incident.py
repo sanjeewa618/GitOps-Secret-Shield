@@ -25,6 +25,8 @@ class IncidentBase(BaseModel):
     occurrence_count: Optional[int] = 1
     is_false_positive: Optional[bool] = False
     false_positive_reason: Optional[str] = None
+    owner_user_id: Optional[int] = None
+    repository_id: Optional[int] = None
 
 
 class IncidentCreate(IncidentBase):
@@ -44,6 +46,8 @@ class IncidentUpdate(BaseModel):
     occurrence_count: Optional[int] = 1
     is_false_positive: Optional[bool] = False
     false_positive_reason: Optional[str] = None
+    owner_user_id: Optional[int] = None
+    repository_id: Optional[int] = None
 
 
 class IncidentResponse(IncidentBase):

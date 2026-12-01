@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 
 from app.database.session import get_db
 from app.models.incident import IncidentStatus
+from app.models.repository import Repository, SecurityScan
 from app.schemas.incident import IncidentCreate
 from app.services.incident_service import IncidentService
 from app.services.github_service import GitHubService
@@ -82,6 +83,15 @@ async def github_webhook(request: Request, db: Session = Depends(get_db)):
         pusher = payload.get("pusher", {}).get("name", "unknown")
         commits = payload.get("commits", [])
 
+        # Look up registered repository (if any) to bind tenant ownership & scan record
+        from sqlalchemy import select
+        registered_repo = db.scalars(
+            select(Repository).where(
+                Repository.full_name == repo_name,
+                Repository.connection_status == "connected",
+            )
+        ).first()
+
         raw_findings: List[Dict[str, Any]] = []
 
         # Step 5a: Scan commit messages for sensitive data
@@ -142,6 +152,8 @@ async def github_webhook(request: Request, db: Session = Depends(get_db)):
                     secret_category=finding.get("secret_category", "generic_secret"),
                     risk_score=finding.get("risk_score", 75.0),
                     risk_factors=finding.get("risk_factors"),
+                    owner_user_id=registered_repo.owner_user_id if registered_repo else None,
+                    repository_id=registered_repo.id if registered_repo else None,
                 )
                 incident_obj, created = IncidentService.create_or_get_incident(db, incident_in)
                 SECRETS_DETECTED_TOTAL.labels(severity=(incident_obj.severity or "CRITICAL").upper()).inc()

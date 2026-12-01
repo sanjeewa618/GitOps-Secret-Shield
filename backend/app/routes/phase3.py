@@ -21,7 +21,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.services.auth_service import require_admin, require_developer, UserInDB
+from app.routes.incidents import _authorize_incident_access
+from app.services.auth_service import require_admin, require_developer, get_optional_current_user, UserInDB
+from app.services.incident_service import IncidentService
 from app.services.git_history_service import GitHistoryService
 from app.services.correlation_service import CorrelationService
 from app.services.remediation_service import RemediationService
@@ -137,8 +139,15 @@ def list_git_history_findings(
 # ── Task 4: Incident Correlation ──────────────────────────────────────────────
 
 @router.get("/incidents/{incident_id}/correlated")
-def get_correlated_incidents(incident_id: str, db: Session = Depends(get_db)):
-    """Retrieve incidents correlated with the specified incident."""
+def get_correlated_incidents(
+    incident_id: str,
+    db: Session = Depends(get_db),
+    current_user: Optional[UserInDB] = Depends(get_optional_current_user),
+):
+    """Retrieve incidents correlated with the specified incident (tenant-isolated)."""
+    inc = IncidentService.get_by_incident_id(db, incident_id)
+    if inc:
+        _authorize_incident_access(inc, current_user)
     result = CorrelationService.get_correlated_incidents(db, incident_id)
     if not result.get("found"):
         raise HTTPException(
@@ -158,8 +167,15 @@ def list_correlation_groups(db: Session = Depends(get_db)):
 # ── Task 5: Automated Remediation Workflow ────────────────────────────────────
 
 @router.get("/incidents/{incident_id}/remediation/plan")
-def get_remediation_plan(incident_id: str, db: Session = Depends(get_db)):
-    """Preview remediation recommendation for an incident."""
+def get_remediation_plan(
+    incident_id: str,
+    db: Session = Depends(get_db),
+    current_user: Optional[UserInDB] = Depends(get_optional_current_user),
+):
+    """Preview remediation recommendation for an incident (tenant-isolated)."""
+    inc = IncidentService.get_by_incident_id(db, incident_id)
+    if inc:
+        _authorize_incident_access(inc, current_user)
     plan = RemediationService.build_remediation_plan(db, incident_id)
     if not plan.get("found"):
         raise HTTPException(
@@ -193,8 +209,15 @@ def execute_remediation(
 
 
 @router.get("/incidents/{incident_id}/remediation/audit")
-def get_remediation_audit(incident_id: str, db: Session = Depends(get_db)):
-    """Retrieve remediation audit trail for an incident."""
+def get_remediation_audit(
+    incident_id: str,
+    db: Session = Depends(get_db),
+    current_user: Optional[UserInDB] = Depends(get_optional_current_user),
+):
+    """Retrieve remediation audit trail for an incident (tenant-isolated)."""
+    inc = IncidentService.get_by_incident_id(db, incident_id)
+    if inc:
+        _authorize_incident_access(inc, current_user)
     logs = RemediationService.get_audit_history(db, incident_id)
     return {
         "incident_id": incident_id,
