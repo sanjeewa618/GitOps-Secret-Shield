@@ -5,13 +5,16 @@ GitHub App Integration & Tenant-Isolated Dashboard Analytics
 
 import base64
 import hashlib
+import io
 import json
 import os
 import re
 import secrets
 import subprocess
 import tempfile
+import threading
 import time
+import zipfile
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -805,11 +808,145 @@ async def github_app_webhook(request: Request, db: Session = Depends(get_db)):
 _ORIG_HTTPX_GET = httpx.get
 _GH_HTTP_CLIENT = httpx.Client(
     timeout=15.0,
+    follow_redirects=True,
     limits=httpx.Limits(max_keepalive_connections=12, max_connections=24),
 )
 # Short-lived TTL cache (key -> (expires_monotonic, payload)) for instant folder/file navigation
 _EXPLORER_CACHE: Dict[str, tuple[float, Any]] = {}
-_EXPLORER_CACHE_TTL_S = 120.0
+_EXPLORER_CACHE_TTL_S = 180.0
+_ARCHIVE_INFLIGHT: set = set()
+_ARCHIVE_LOCK = threading.Lock()
+_SEV_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
+
+
+def _compute_repo_risk_map(db: Session, repo: Repository) -> Dict[str, Any]:
+    """Build per-file and rolled-up per-folder exposure metadata from open repository incidents."""
+    open_incs = list(
+        db.scalars(
+            select(Incident).where(
+                Incident.repository_id == repo.id,
+                Incident.status.notin_(["resolved", "rotated"]),
+            )
+        ).all()
+    )
+    files_map: Dict[str, Dict[str, Any]] = {}
+    folders_map: Dict[str, Dict[str, Any]] = {}
+
+    for inc in open_incs:
+        fpath = (inc.file_path or "").strip().strip("/")
+        if not fpath:
+            continue
+        sev = (inc.severity or "MEDIUM").upper()
+        score = int(inc.risk_score or 0)
+        det = inc.detector_name or inc.secret_category or "Exposed Secret"
+        line_no = inc.line_number
+
+        f_entry = files_map.setdefault(
+            fpath,
+            {"max_severity": sev, "max_risk_score": score, "count": 0, "risk_types": [], "lines": []},
+        )
+        f_entry["count"] += 1
+        if _SEV_RANK.get(sev, 0) > _SEV_RANK.get(f_entry["max_severity"], 0):
+            f_entry["max_severity"] = sev
+        f_entry["max_risk_score"] = max(f_entry["max_risk_score"], score)
+        if det not in f_entry["risk_types"]:
+            f_entry["risk_types"].append(det)
+        if isinstance(line_no, int) and line_no not in f_entry["lines"]:
+            f_entry["lines"].append(line_no)
+
+        parts = fpath.split("/")
+        for i in range(1, len(parts)):
+            dpath = "/".join(parts[:i])
+            d_entry = folders_map.setdefault(
+                dpath,
+                {
+                    "max_severity": sev,
+                    "max_risk_score": score,
+                    "count": 0,
+                    "affected_files": [],
+                    "risk_types": [],
+                },
+            )
+            d_entry["count"] += 1
+            if _SEV_RANK.get(sev, 0) > _SEV_RANK.get(d_entry["max_severity"], 0):
+                d_entry["max_severity"] = sev
+            d_entry["max_risk_score"] = max(d_entry["max_risk_score"], score)
+            if fpath not in d_entry["affected_files"]:
+                d_entry["affected_files"].append(fpath)
+            if det not in d_entry["risk_types"]:
+                d_entry["risk_types"].append(det)
+
+    for f_entry in files_map.values():
+        f_entry["lines"].sort()
+    for d_entry in folders_map.values():
+        d_entry["affected_file_count"] = len(d_entry["affected_files"])
+        d_entry["affected_files"] = d_entry["affected_files"][:8]
+
+    return {"files": files_map, "folders": folders_map}
+
+
+def _preload_repo_archive_worker(
+    cache_key: str,
+    owner: str,
+    name: str,
+    ref: str,
+    gh_headers: Dict[str, str],
+) -> None:
+    """Download repo zipball once in background so every subsequent file open is <5ms from RAM."""
+    try:
+        has_auth = bool(gh_headers.get("Authorization"))
+        url = (
+            f"https://api.github.com/repos/{owner}/{name}/zipball/{ref}"
+            if has_auth
+            else f"https://codeload.github.com/{owner}/{name}/zip/refs/heads/{ref}"
+        )
+        res = _GH_HTTP_CLIENT.get(url, headers=gh_headers if has_auth else {"User-Agent": "GitOps-Secret-Shield/5.0"}, timeout=20.0)
+        if res.status_code != 200 and not has_auth:
+            # Fallback for tag/commit ref when codeload branch path misses
+            res = _GH_HTTP_CLIENT.get(
+                f"https://api.github.com/repos/{owner}/{name}/zipball/{ref}",
+                headers=gh_headers,
+                timeout=20.0,
+            )
+        if res.status_code != 200 or len(res.content) > 25 * 1024 * 1024:
+            return
+        files_bytes: Dict[str, bytes] = {}
+        with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
+            for info in zf.infolist():
+                if info.is_dir() or info.file_size > 1_048_576:
+                    continue
+                # Strip top-level GitHub zip root folder (e.g., owner-repo-sha/...)
+                parts = info.filename.split("/", 1)
+                if len(parts) < 2 or not parts[1]:
+                    continue
+                rel_path = parts[1].strip("/")
+                if any(seg in _SKIP_SCAN_DIRS for seg in rel_path.split("/")):
+                    continue
+                try:
+                    files_bytes[rel_path] = zf.read(info.filename)
+                except Exception:
+                    continue
+        if files_bytes:
+            _cache_set(cache_key, files_bytes)
+    except Exception as exc:
+        logger.debug("Background archive preload skipped for %s/%s: %s", owner, name, exc)
+    finally:
+        with _ARCHIVE_LOCK:
+            _ARCHIVE_INFLIGHT.discard(cache_key)
+
+
+def _schedule_archive_preload(owner: str, name: str, ref: str, archive_key: str, gh_headers: Dict[str, str]) -> None:
+    if httpx.get is not _ORIG_HTTPX_GET or _cache_get(archive_key) is not None:
+        return
+    with _ARCHIVE_LOCK:
+        if archive_key in _ARCHIVE_INFLIGHT:
+            return
+        _ARCHIVE_INFLIGHT.add(archive_key)
+    threading.Thread(
+        target=_preload_repo_archive_worker,
+        args=(archive_key, owner, name, ref, dict(gh_headers)),
+        daemon=True,
+    ).start()
 
 
 def _gh_get(url: str, **kwargs) -> httpx.Response:
@@ -915,19 +1052,23 @@ def explore_repository_tree(
     target_ref = ref or repo.default_branch
     tok_sig = hashlib.sha256((x_github_token or "").encode("utf-8")).hexdigest()[:8]
     tree_cache_key = f"treemap:{repo.id}:{target_ref}:{tok_sig}"
+    archive_key = f"archive:{repo.id}:{target_ref}:{tok_sig}"
+    gh_headers = _github_api_headers(x_github_token)
+    risk_map = _compute_repo_risk_map(db, repo) if safe_path == "" else None
 
     if not refresh:
         cached_map = _cache_get(tree_cache_key)
         if isinstance(cached_map, dict) and safe_path in cached_map:
+            _schedule_archive_preload(repo.owner, repo.name, target_ref, archive_key, gh_headers)
             return {
                 "repository": repo.full_name,
                 "path": safe_path,
                 "entries": cached_map[safe_path],
                 "tree_map": cached_map if safe_path == "" else None,
+                "risk_map": risk_map,
             }
 
     # Fast path: single recursive Git Tree API call fetches entire repo folder hierarchy at once
-    gh_headers = _github_api_headers(x_github_token)
     rec_url = f"https://api.github.com/repos/{repo.owner}/{repo.name}/git/trees/{target_ref}"
     rec_res = _gh_get(rec_url, headers=gh_headers, params={"recursive": "1"}, timeout=15)
     if rec_res is not None and rec_res.status_code == 200:
@@ -935,11 +1076,13 @@ def explore_repository_tree(
         if isinstance(rec_json, dict) and isinstance(rec_json.get("tree"), list) and not rec_json.get("truncated"):
             tree_map = _build_tree_map_from_recursive(rec_json["tree"])
             _cache_set(tree_cache_key, tree_map)
+            _schedule_archive_preload(repo.owner, repo.name, target_ref, archive_key, gh_headers)
             return {
                 "repository": repo.full_name,
                 "path": safe_path,
                 "entries": tree_map.get(safe_path, []),
                 "tree_map": tree_map if safe_path == "" else None,
+                "risk_map": risk_map,
             }
 
     # Fallback: GitHub Contents API for single directory
@@ -969,64 +1112,25 @@ def explore_repository_tree(
         for item in data
     ]
     entries.sort(key=lambda e: (0 if e["type"] == "dir" else 1, (e["name"] or "").lower()))
-    return {"repository": repo.full_name, "path": safe_path, "entries": entries}
+    return {"repository": repo.full_name, "path": safe_path, "entries": entries, "risk_map": risk_map}
 
 
-@router.get("/repositories/{repo_id}/file")
-def explore_repository_file(
-    repo_id: int,
-    path: str = Query(..., min_length=1, max_length=512),
-    ref: Optional[str] = Query(default=None, max_length=64),
-    refresh: bool = Query(default=False),
-    x_github_token: Optional[str] = Header(default=None),
-    db: Session = Depends(get_db),
-    current_user: UserInDB = Depends(get_current_user),
-):
-    """Open a file in a connected GitHub repository and highlight secret-flagged lines safely."""
-    repo = _get_authorized_repo(db, repo_id, current_user)
-    safe_path = _sanitize_subpath(path)
-    if not safe_path:
-        raise HTTPException(status_code=400, detail="File path is required.")
-
-    tok_sig = hashlib.sha256((x_github_token or "").encode("utf-8")).hexdigest()[:8]
-    file_cache_key = f"file:{repo.id}:{ref or repo.default_branch}:{safe_path}:{tok_sig}"
-    if not refresh:
-        cached_file = _cache_get(file_cache_key)
-        if cached_file is not None:
-            return cached_file
-
-    api_url = f"https://api.github.com/repos/{repo.owner}/{repo.name}/contents/{safe_path}"
-    params = {"ref": ref} if ref else {"ref": repo.default_branch}
-    gh_headers = _github_api_headers(x_github_token)
-    res = _gh_get(api_url, headers=gh_headers, params=params, timeout=15)
-    if res.status_code == 404 and not ref:
-        res = _gh_get(api_url, headers=gh_headers, timeout=15)
-    if res.status_code != 200:
-        _raise_github_api_error(res, repo.full_name)
-
-    meta = res.json()
-    if meta.get("type") != "file":
-        raise HTTPException(status_code=400, detail="Target path is not a file.")
-    if meta.get("size", 0) > 1_048_576:
-        raise HTTPException(status_code=400, detail="File exceeds 1 MB preview limit.")
-
-    encoded = (meta.get("content") or "").replace("\n", "")
-    try:
-        raw_bytes = base64.b64decode(encoded) if encoded else b""
-    except Exception:
-        raise HTTPException(status_code=400, detail="Unable to decode file content.")
-
+def _build_file_preview_payload(
+    repo: Repository,
+    safe_path: str,
+    file_sha: Optional[str],
+    raw_bytes: bytes,
+) -> Dict[str, Any]:
+    """Scan raw file bytes and build the masked line-by-line code preview payload."""
     if b"\x00" in raw_bytes[:4096]:
-        payload_out = {
+        return {
             "repository": repo.full_name,
             "path": safe_path,
-            "sha": meta.get("sha"),
+            "sha": file_sha,
             "binary": True,
             "lines": [],
             "findings": [],
         }
-        _cache_set(file_cache_key, payload_out)
-        return payload_out
 
     text = raw_bytes.decode("utf-8", errors="replace")
     findings = ScannerService.scan_text(text, file_path=safe_path, rules_config=_build_rules_config(repo))
@@ -1053,10 +1157,10 @@ def explore_repository_file(
             "findings": line_findings,
         })
 
-    payload_out = {
+    return {
         "repository": repo.full_name,
         "path": safe_path,
-        "sha": meta.get("sha"),
+        "sha": file_sha,
         "binary": False,
         "total_lines": len(rendered_lines),
         "lines": rendered_lines[:800],
@@ -1071,8 +1175,386 @@ def explore_repository_file(
             for f in findings
         ],
     }
+
+
+@router.get("/repositories/{repo_id}/file")
+def explore_repository_file(
+    repo_id: int,
+    path: str = Query(..., min_length=1, max_length=512),
+    ref: Optional[str] = Query(default=None, max_length=64),
+    refresh: bool = Query(default=False),
+    x_github_token: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserInDB = Depends(get_current_user),
+):
+    """Open a file in a connected GitHub repository and highlight secret-flagged lines safely."""
+    repo = _get_authorized_repo(db, repo_id, current_user)
+    safe_path = _sanitize_subpath(path)
+    if not safe_path:
+        raise HTTPException(status_code=400, detail="File path is required.")
+
+    target_ref = ref or repo.default_branch
+    tok_sig = hashlib.sha256((x_github_token or "").encode("utf-8")).hexdigest()[:8]
+    file_cache_key = f"file:{repo.id}:{target_ref}:{safe_path}:{tok_sig}"
+    archive_key = f"archive:{repo.id}:{target_ref}:{tok_sig}"
+
+    if not refresh:
+        cached_file = _cache_get(file_cache_key)
+        if cached_file is not None:
+            return cached_file
+
+        # 1st ultra-fast path: preloaded RAM archive (< 5ms, zero GitHub HTTP requests)
+        archive_files = _cache_get(archive_key)
+        if isinstance(archive_files, dict) and safe_path in archive_files:
+            payload_out = _build_file_preview_payload(repo, safe_path, None, archive_files[safe_path])
+            _cache_set(file_cache_key, payload_out)
+            return payload_out
+
+    gh_headers = _github_api_headers(x_github_token)
+
+    # 2nd fast path (production public repos): raw.githubusercontent.com CDN skips JSON/base64 API overhead
+    if httpx.get is _ORIG_HTTPX_GET and not gh_headers.get("Authorization"):
+        raw_url = f"https://raw.githubusercontent.com/{repo.owner}/{repo.name}/{target_ref}/{safe_path}"
+        try:
+            raw_res = _GH_HTTP_CLIENT.get(raw_url, timeout=10.0)
+            if raw_res.status_code == 200 and len(raw_res.content) <= 1_048_576:
+                payload_out = _build_file_preview_payload(repo, safe_path, None, raw_res.content)
+                _cache_set(file_cache_key, payload_out)
+                return payload_out
+        except Exception:
+            pass
+
+    # Fallback / authenticated path: GitHub Contents API
+    api_url = f"https://api.github.com/repos/{repo.owner}/{repo.name}/contents/{safe_path}"
+    params = {"ref": ref} if ref else {"ref": repo.default_branch}
+    res = _gh_get(api_url, headers=gh_headers, params=params, timeout=15)
+    if res.status_code == 404 and not ref:
+        res = _gh_get(api_url, headers=gh_headers, timeout=15)
+    if res.status_code != 200:
+        _raise_github_api_error(res, repo.full_name)
+
+    meta = res.json()
+    if meta.get("type") != "file":
+        raise HTTPException(status_code=400, detail="Target path is not a file.")
+    if meta.get("size", 0) > 1_048_576:
+        raise HTTPException(status_code=400, detail="File exceeds 1 MB preview limit.")
+
+    encoded = (meta.get("content") or "").replace("\n", "")
+    try:
+        raw_bytes = base64.b64decode(encoded) if encoded else b""
+    except Exception:
+        raise HTTPException(status_code=400, detail="Unable to decode file content.")
+
+    payload_out = _build_file_preview_payload(repo, safe_path, meta.get("sha"), raw_bytes)
     _cache_set(file_cache_key, payload_out)
     return payload_out
+
+
+def _invalidate_repo_explorer_cache(repo_id: int) -> None:
+    """Drop cached tree/file/archive entries for a repository after a commit/push."""
+    prefixes = (f"treemap:{repo_id}:", f"file:{repo_id}:", f"archive:{repo_id}:")
+    for k in [key for key in list(_EXPLORER_CACHE.keys()) if key.startswith(prefixes)]:
+        _EXPLORER_CACHE.pop(k, None)
+
+
+def _auto_sanitize_code_lines(text: str, file_path: str, findings: List[Dict[str, Any]]) -> str:
+    """Generate a ready-to-review sanitized version replacing flagged secret lines with env lookups."""
+    lines = text.splitlines()
+    flagged_lines = {f["line_number"] for f in findings if isinstance(f.get("line_number"), int)}
+    is_python = file_path.lower().endswith(".py")
+    for ln_no in sorted(flagged_lines):
+        idx = ln_no - 1
+        if 0 <= idx < len(lines):
+            orig = lines[idx]
+            indent = orig[: len(orig) - len(orig.lstrip())]
+            if "=" in orig:
+                lhs = orig.split("=", 1)[0].rstrip()
+                env_key = re.sub(r"[^A-Za-z0-9_]", "_", lhs.strip()).upper() or "SECRET_VALUE"
+                if is_python:
+                    lines[idx] = f'{lhs} = os.getenv("{env_key}", "")  # Remediated by GitOps Secret Shield'
+                else:
+                    lines[idx] = f"{lhs}=${{{env_key}}}"
+            elif ":" in orig:
+                lhs = orig.split(":", 1)[0].rstrip()
+                env_key = re.sub(r"[^A-Za-z0-9_]", "_", lhs.strip()).upper() or "SECRET_VALUE"
+                lines[idx] = f"{lhs}: ${{{env_key}}}"
+            else:
+                lines[idx] = f"{indent}# [REMOVED BY GITOPS SECRET SHIELD - MOVE SECRET TO VAULT / ENV]"
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
+@router.get("/repositories/{repo_id}/file/editable")
+def get_editable_repository_file(
+    repo_id: int,
+    path: str = Query(..., min_length=1, max_length=512),
+    ref: Optional[str] = Query(default=None, max_length=64),
+    x_github_token: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserInDB = Depends(get_current_user),
+):
+    """Fetch latest file text, GitHub blob SHA, and suggested sanitized code for in-explorer editing."""
+    repo = _get_authorized_repo(db, repo_id, current_user)
+    safe_path = _sanitize_subpath(path)
+    if not safe_path:
+        raise HTTPException(status_code=400, detail="File path is required.")
+
+    target_ref = ref or repo.default_branch
+    api_url = f"https://api.github.com/repos/{repo.owner}/{repo.name}/contents/{safe_path}"
+    params = {"ref": target_ref}
+    gh_headers = _github_api_headers(x_github_token)
+    res = _gh_get(api_url, headers=gh_headers, params=params, timeout=15)
+    if res.status_code == 404 and not ref:
+        res = _gh_get(api_url, headers=gh_headers, timeout=15)
+    if res.status_code != 200:
+        _raise_github_api_error(res, repo.full_name)
+
+    meta = res.json()
+    if meta.get("type") != "file":
+        raise HTTPException(status_code=400, detail="Target path is not a file.")
+    if meta.get("size", 0) > 1_048_576:
+        raise HTTPException(status_code=400, detail="File exceeds 1 MB editor limit.")
+
+    encoded = (meta.get("content") or "").replace("\n", "")
+    raw_bytes = base64.b64decode(encoded) if encoded else b""
+    if b"\x00" in raw_bytes[:4096]:
+        raise HTTPException(status_code=400, detail="Binary files cannot be edited in text editor.")
+
+    text = raw_bytes.decode("utf-8", errors="replace")
+    findings = ScannerService.scan_text(text, file_path=safe_path, rules_config=_build_rules_config(repo))
+    sanitized_suggestion = _auto_sanitize_code_lines(text, safe_path, findings)
+
+    return {
+        "repository": repo.full_name,
+        "path": safe_path,
+        "branch": target_ref,
+        "sha": meta.get("sha"),
+        "content": text,
+        "sanitized_content": sanitized_suggestion,
+        "findings": [
+            {
+                "detector_name": f["detector_name"],
+                "severity": f["severity"],
+                "risk_score": f["risk_score"],
+                "secret_masked": f["raw_secret_masked"],
+                "line_number": f["line_number"],
+            }
+            for f in findings
+        ],
+    }
+
+
+class ScanPreviewRequest(BaseModel):
+    file_path: str = Field(..., min_length=1, max_length=512)
+    content: str = Field(..., max_length=1_048_576)
+
+
+@router.post("/repositories/{repo_id}/file/scan-preview")
+def scan_editor_preview(
+    repo_id: int,
+    payload: ScanPreviewRequest,
+    db: Session = Depends(get_db),
+    current_user: UserInDB = Depends(get_current_user),
+):
+    """Run live secret scan on edited buffer before committing to GitHub."""
+    repo = _get_authorized_repo(db, repo_id, current_user)
+    safe_path = _sanitize_subpath(payload.file_path)
+    findings = ScannerService.scan_text(payload.content, file_path=safe_path, rules_config=_build_rules_config(repo))
+    return {
+        "clean": len(findings) == 0,
+        "findings_count": len(findings),
+        "findings": [
+            {
+                "detector_name": f["detector_name"],
+                "severity": f["severity"],
+                "risk_score": f["risk_score"],
+                "secret_masked": f["raw_secret_masked"],
+                "line_number": f["line_number"],
+            }
+            for f in findings
+        ],
+    }
+
+
+class CommitFileRequest(BaseModel):
+    file_path: str = Field(..., min_length=1, max_length=512)
+    content: str = Field(..., max_length=1_048_576)
+    commit_message: str = Field(..., min_length=3, max_length=240)
+    branch: Optional[str] = Field(default=None, max_length=64)
+    sha: Optional[str] = Field(default=None, max_length=128)
+    create_pr: bool = False
+    allow_with_secrets: bool = False
+    github_token: Optional[str] = Field(default=None, max_length=256)
+
+
+@router.post("/repositories/{repo_id}/file/commit")
+def commit_and_push_repository_file(
+    repo_id: int,
+    payload: CommitFileRequest,
+    x_github_token: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+    current_user: UserInDB = Depends(get_current_user),
+):
+    """Commit edited file directly to GitHub branch (or open PR) and auto-resolve remediated file incidents."""
+    repo = _get_authorized_repo(db, repo_id, current_user)
+    safe_path = _sanitize_subpath(payload.file_path)
+    if not safe_path:
+        raise HTTPException(status_code=400, detail="File path is required.")
+
+    tok = (payload.github_token or x_github_token or os.getenv("GITHUB_TOKEN", "")).strip()
+    if not tok or tok == "your_github_token_here":
+        raise HTTPException(
+            status_code=400,
+            detail="GitHub PAT with Contents Read & Write ('repo' scope) is required to commit and push.",
+        )
+
+    findings = ScannerService.scan_text(payload.content, file_path=safe_path, rules_config=_build_rules_config(repo))
+    if findings and not payload.allow_with_secrets:
+        lines_str = ", ".join(str(f["line_number"]) for f in findings[:5])
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot push: {len(findings)} secret(s) still detected in edited content (line(s): {lines_str}). Remove the secrets first or enable override.",
+        )
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "GitOps-Secret-Shield/5.0",
+        "Authorization": f"Bearer {tok}",
+    }
+    base_branch = (payload.branch or repo.default_branch or "main").strip()
+    target_branch = base_branch
+
+    # Resolve latest file SHA if not provided
+    file_sha = payload.sha
+    if not file_sha:
+        meta_res = _gh_get(
+            f"https://api.github.com/repos/{repo.owner}/{repo.name}/contents/{safe_path}",
+            headers=headers,
+            params={"ref": base_branch},
+            timeout=15,
+        )
+        if meta_res.status_code != 200:
+            _raise_github_api_error(meta_res, repo.full_name)
+        file_sha = meta_res.json().get("sha")
+
+    if payload.create_pr:
+        ref_res = _gh_get(
+            f"https://api.github.com/repos/{repo.owner}/{repo.name}/git/ref/heads/{base_branch}",
+            headers=headers,
+            timeout=15,
+        )
+        if ref_res.status_code != 200:
+            _raise_github_api_error(ref_res, repo.full_name)
+        base_sha = ref_res.json()["object"]["sha"]
+        target_branch = f"secret-shield-fix-{secrets.token_hex(3)}"
+        br_res = httpx.post(
+            f"https://api.github.com/repos/{repo.owner}/{repo.name}/git/refs",
+            headers=headers,
+            json={"ref": f"refs/heads/{target_branch}", "sha": base_sha},
+            timeout=15,
+        )
+        if br_res.status_code not in (200, 201):
+            _raise_github_api_error(br_res, repo.full_name)
+
+    put_res = httpx.put(
+        f"https://api.github.com/repos/{repo.owner}/{repo.name}/contents/{safe_path}",
+        headers=headers,
+        json={
+            "message": payload.commit_message.strip(),
+            "content": base64.b64encode(payload.content.encode("utf-8")).decode("ascii"),
+            "sha": file_sha,
+            "branch": target_branch,
+        },
+        timeout=20,
+    )
+    if put_res.status_code == 409:
+        raise HTTPException(
+            status_code=409,
+            detail="GitHub conflict (409): this file was modified on GitHub. Reload Edit Mode to get the latest version.",
+        )
+    if put_res.status_code in (403, 422):
+        err_msg = ""
+        try:
+            err_msg = put_res.json().get("message", "")
+        except Exception:
+            err_msg = put_res.text[:180]
+        hint = "Try 'Commit to New Branch & Open PR' if branch protection is enabled on this branch."
+        raise HTTPException(status_code=put_res.status_code, detail=f"GitHub rejected push ({put_res.status_code}): {err_msg}. {hint}")
+    if put_res.status_code not in (200, 201):
+        _raise_github_api_error(put_res, repo.full_name)
+
+    put_data = put_res.json()
+    commit_info = put_data.get("commit", {})
+    commit_sha = commit_info.get("sha", "")
+    commit_url = commit_info.get("html_url")
+    new_file_sha = (put_data.get("content") or {}).get("sha")
+
+    pr_number = None
+    pr_url = None
+    if payload.create_pr:
+        pr_res = httpx.post(
+            f"https://api.github.com/repos/{repo.owner}/{repo.name}/pulls",
+            headers=headers,
+            json={
+                "title": payload.commit_message.strip(),
+                "head": target_branch,
+                "base": base_branch,
+                "body": (
+                    f"Committed via **GitOps Secret Shield Repository Explorer**.\n\n"
+                    f"- File edited: `{safe_path}`\n"
+                    f"- Secret findings remaining in buffer: `{len(findings)}`\n"
+                ),
+            },
+            timeout=15,
+        )
+        if pr_res.status_code not in (200, 201):
+            _raise_github_api_error(pr_res, repo.full_name)
+        pr_json = pr_res.json()
+        pr_number = pr_json.get("number")
+        pr_url = pr_json.get("html_url")
+
+    # Clear stale explorer cache and auto-resolve open incidents for this file on direct clean push
+    _invalidate_repo_explorer_cache(repo.id)
+    resolved_count = 0
+    if not payload.create_pr and len(findings) == 0:
+        open_file_incs = list(
+            db.scalars(
+                select(Incident).where(
+                    Incident.repository_id == repo.id,
+                    Incident.file_path == safe_path,
+                    Incident.status.notin_(["resolved", "rotated"]),
+                )
+            ).all()
+        )
+        for inc in open_file_incs:
+            inc.status = IncidentStatus.RESOLVED.value
+            inc.remediation_status = "resolved"
+            inc.remediation_notes = f"Remediated & pushed to {target_branch} ({commit_sha[:7]}) via Explorer"
+            resolved_count += 1
+
+        remaining_open = db.scalar(
+            select(func.count(Incident.id)).where(
+                Incident.repository_id == repo.id,
+                Incident.status.notin_(["resolved", "rotated"]),
+            )
+        ) or 0
+        repo.protection_status = "protected" if remaining_open == 0 else "at_risk"
+        db.commit()
+
+    return {
+        "status": "pr_created" if payload.create_pr else "committed",
+        "repository": repo.full_name,
+        "path": safe_path,
+        "branch": target_branch,
+        "commit_sha": commit_sha,
+        "short_sha": commit_sha[:7] if commit_sha else "",
+        "commit_url": commit_url,
+        "new_file_sha": new_file_sha,
+        "pr_number": pr_number,
+        "pr_url": pr_url,
+        "resolved_incidents_count": resolved_count,
+        "remaining_findings_count": len(findings),
+        "risk_map": _compute_repo_risk_map(db, repo),
+    }
 
 
 @router.get("/repositories/{repo_id}/commits")

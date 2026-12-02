@@ -476,5 +476,104 @@ class TestRepoExplorerAndFixPR:
             assert p_res.status_code == 200
             assert p_res.json()["pulls"][0]["number"] == 7
 
+    def test_in_explorer_edit_scan_and_commit_push(self):
+        import base64
+        from unittest.mock import patch, MagicMock
+
+        headers_a, _ = _register_and_headers("editA")
+        headers_b, _ = _register_and_headers("editB")
+
+        r_repo = client.post("/api/v1/repositories", json={"full_name": f"{TEST_PREFIX}/editor-repo"}, headers=headers_a)
+        assert r_repo.status_code == 201
+        repo_id = r_repo.json()["repository"]["id"]
+
+        syn_secret = "".join(["ghp_", "K9L8M7", "N6P5Q4", "R3S2T1", "U0V9W8", "X7Y6Z5", "A4B3C2"])
+        # Record an open incident on .env so we verify auto-resolution after clean commit & push
+        r_scan = client.post(
+            "/api/v1/scans/run",
+            json={"repository_id": repo_id, "content": f"TOKEN={syn_secret}\n", "file_path": ".env"},
+            headers=headers_a,
+        )
+        assert r_scan.status_code == 201
+        assert len(r_scan.json()["incident_ids"]) == 1
+
+        encoded_env = base64.b64encode(f"APP_ENV=prod\nTOKEN={syn_secret}\n".encode("utf-8")).decode("ascii")
+
+        def fake_get(url, *args, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            if "/contents/.env" in url:
+                resp.json.return_value = {"type": "file", "size": 60, "sha": "oldsha1234", "content": encoded_env}
+            return resp
+
+        def fake_put(url, *args, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {
+                "commit": {"sha": "abc987654321", "html_url": "https://github.com/x/y/commit/abc9876"},
+                "content": {"sha": "newsha5678"},
+            }
+            return resp
+
+        # Tenant isolation on editable endpoint
+        assert client.get(f"/api/v1/repositories/{repo_id}/file/editable?path=.env", headers=headers_b).status_code == 403
+
+        with patch("app.routes.repositories.httpx.get", side_effect=fake_get), \
+             patch("app.routes.repositories.httpx.put", side_effect=fake_put):
+            ed_res = client.get(f"/api/v1/repositories/{repo_id}/file/editable?path=.env", headers=headers_a)
+            assert ed_res.status_code == 200
+            ed_data = ed_res.json()
+            assert ed_data["sha"] == "oldsha1234"
+            assert "${TOKEN}" in ed_data["sanitized_content"]
+            assert len(ed_data["findings"]) == 1
+
+            # Live scan preview rejects dirty buffer, passes sanitized buffer
+            dirty_scan = client.post(
+                f"/api/v1/repositories/{repo_id}/file/scan-preview",
+                json={"file_path": ".env", "content": ed_data["content"]},
+                headers=headers_a,
+            )
+            assert dirty_scan.status_code == 200 and dirty_scan.json()["clean"] is False
+
+            clean_scan = client.post(
+                f"/api/v1/repositories/{repo_id}/file/scan-preview",
+                json={"file_path": ".env", "content": ed_data["sanitized_content"]},
+                headers=headers_a,
+            )
+            assert clean_scan.status_code == 200 and clean_scan.json()["clean"] is True
+
+            # Direct commit with secrets still present is blocked by default
+            blocked_push = client.post(
+                f"/api/v1/repositories/{repo_id}/file/commit",
+                json={
+                    "file_path": ".env",
+                    "content": ed_data["content"],
+                    "commit_message": "update env",
+                    "sha": "oldsha1234",
+                    "github_token": "ghp_dummy_write_token_for_test_only",
+                },
+                headers=headers_a,
+            )
+            assert blocked_push.status_code == 400
+
+            # Clean commit & push succeeds and auto-resolves open incidents for .env
+            ok_push = client.post(
+                f"/api/v1/repositories/{repo_id}/file/commit",
+                json={
+                    "file_path": ".env",
+                    "content": ed_data["sanitized_content"],
+                    "commit_message": "chore(security): remove exposed token from .env",
+                    "sha": "oldsha1234",
+                    "github_token": "ghp_dummy_write_token_for_test_only",
+                },
+                headers=headers_a,
+            )
+            assert ok_push.status_code == 200, ok_push.text
+            push_data = ok_push.json()
+            assert push_data["status"] == "committed"
+            assert push_data["short_sha"] == "abc9876"
+            assert push_data["resolved_incidents_count"] == 1
+            assert ".env" not in push_data["risk_map"]["files"]
+
 
 

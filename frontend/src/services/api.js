@@ -325,6 +325,29 @@ export const api = {
     return fetchJSON(`${API_BASE}/api/v1/repositories/${repoId}/file?${q.toString()}`, { headers });
   },
 
+  async getEditableRepoFile(repoId, path, ref = '', githubToken = '') {
+    const q = new URLSearchParams({ path });
+    if (ref) q.set('ref', ref);
+    const headers = githubToken ? { 'X-GitHub-Token': githubToken } : {};
+    return fetchJSON(`${API_BASE}/api/v1/repositories/${repoId}/file/editable?${q.toString()}`, { headers });
+  },
+
+  async scanRepoFilePreview(repoId, payload) {
+    return fetchJSON(`${API_BASE}/api/v1/repositories/${repoId}/file/scan-preview`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async commitRepoFile(repoId, payload, githubToken = '') {
+    const headers = githubToken ? { 'X-GitHub-Token': githubToken } : {};
+    return fetchJSON(`${API_BASE}/api/v1/repositories/${repoId}/file/commit`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+  },
+
   async getRepoCommits(repoId, branch = '', githubToken = '') {
     const q = branch ? `?branch=${encodeURIComponent(branch)}` : '';
     const headers = githubToken ? { 'X-GitHub-Token': githubToken } : {};
