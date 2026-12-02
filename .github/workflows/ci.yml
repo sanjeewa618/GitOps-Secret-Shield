@@ -109,6 +109,8 @@ jobs:
       ALERT_EMAIL_ENABLED: "false"
       ALERT_SLACK_ENABLED: "false"
       SKIP_LIVE_API: "true"
+      RATE_LIMIT_REQUESTS: "1000"
+      RATE_LIMIT_AUTH_REQUESTS: "500"
 
     steps:
       - name: Checkout code

@@ -49,6 +49,14 @@ def setup_and_cleanup():
         db.commit()
 
 
+@pytest.fixture(autouse=True)
+def reset_rate_limiter_for_fast_ci():
+    """Prevent shared in-memory TestClient rate-limit state from tripping 429 on fast CI runners."""
+    from app.middleware.rate_limit import _request_log
+    _request_log.clear()
+    yield
+
+
 def _register_and_headers(suffix: str) -> tuple[dict, str]:
     uname = f"{TEST_PREFIX}_{suffix}"
     pw = f"Pass_{uuid.uuid4().hex[:8]}!"
